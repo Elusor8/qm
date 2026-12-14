@@ -14,6 +14,7 @@ import {
 import { bestOAuthTokenStatus, CONNECTOR_STATUS_ACCOUNT_TYPES } from "../../credentials/connector-status.ts";
 import type { OAuthTokenStatus } from "../../credentials/keychain.ts";
 import { createEnvSecretSource } from "../../credentials/secret-source.ts";
+import { verifyPortalIdentity, PORTAL_IDENTITY_HEADER } from "../../auth/portal-identity.ts";
 import type { ServerDeps } from "../deps.ts";
 import { personKey, samePerson } from "../../directory/person.ts";
 import { errMessage } from "../../util/errors.ts";
@@ -114,6 +115,14 @@ async function connectorProviderStatus(deps: ServerDeps, principalId: string): P
   return providers;
 }
 
+async function callbackActor(ctx: BaseCtx): Promise<string | null> {
+  const psecret = ctx.deps.portalIdentitySecret ?? ctx.secret;
+  const raw = ctx.req.headers[PORTAL_IDENTITY_HEADER];
+  const token = Array.isArray(raw) ? raw[0] : raw;
+  if (!psecret || !token) return null;
+  return (await verifyPortalIdentity(token, psecret, Date.now()))?.p ?? null;
+}
+
 async function oauthCallback(ctx: BaseCtx): Promise<void> {
   const { res, deps, secret, url, pathname } = ctx;
   const oauthRoute = parseOAuthRoute(pathname)!;
@@ -133,6 +142,10 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
     if (state.provider !== oauthRoute.provider) throw new Error("OAuth provider mismatch");
     if (state.orgId !== undefined && state.orgId !== configOrgId()) {
       throw new Error("OAuth state is for a different org");
+    }
+    const actor = await callbackActor(ctx);
+    if (!samePerson(actor, state.principalId)) {
+      throw new Error("sign in as the person who started this connection to finish it");
     }
     if (
       !deps.replayDedupe ||

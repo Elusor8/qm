@@ -726,6 +726,17 @@ async function coreImpersonate(
   }
 }
 
+async function webUiPrincipal(
+  req: IncomingMessage,
+  session: SessionClaims,
+): Promise<{ principal: string; impersonator: string | undefined }> {
+  const imp = openImpersonation(readCookie(req.headers.cookie, "portal_impersonate"), impersonateKey, Date.now());
+  if (imp && imp.actor === session.sub && imp.org === session.org && (await isAdmin(session.sub))) {
+    return { principal: imp.target, impersonator: session.sub };
+  }
+  return { principal: session.sub, impersonator: undefined };
+}
+
 function isOAuthPublicPassthrough(method: string, pathname: string): boolean {
   if (method !== "GET") return false;
   if (/^\/v1\/connectors\/oauth\/[^/]+\/callback$/.test(pathname)) return true;
@@ -980,7 +991,21 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   }
 
   if (isOAuthPublicPassthrough(method, pathname)) {
-    return proxyToUpstream(req, res, { baseUrl: CORE, path: pathname, search: url.search }, FORWARD_OAUTH_HEADERS);
+    const identity: Record<string, string> = {};
+    if (session && PORTAL_IDENTITY_SECRET) {
+      const { principal, impersonator } = await webUiPrincipal(req, session);
+      identity[PORTAL_IDENTITY_HEADER] = mintPortalIdentity(
+        { p: principal, ...(impersonator ? { imp: impersonator } : {}), exp: Date.now() + 60_000 },
+        PORTAL_IDENTITY_SECRET,
+      );
+    }
+    return proxyToUpstream(
+      req,
+      res,
+      { baseUrl: CORE, path: pathname, search: url.search },
+      FORWARD_OAUTH_HEADERS,
+      identity,
+    );
   }
 
   const dropForm = /^\/drop\/([^/]+)\/form$/.exec(pathname);
@@ -1098,15 +1123,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     }
   }
 
-  let principal = session.sub;
-  let impersonator: string | undefined;
-  if (key === "web-ui") {
-    const imp = openImpersonation(readCookie(req.headers.cookie, "portal_impersonate"), impersonateKey, Date.now());
-    if (imp && imp.actor === session.sub && imp.org === session.org && (await isAdmin(session.sub))) {
-      principal = imp.target;
-      impersonator = session.sub;
-    }
-  }
+  const { principal, impersonator } =
+    key === "web-ui" ? await webUiPrincipal(req, session) : { principal: session.sub, impersonator: undefined };
 
   const forwardPath = key === "web-ui" ? pathname : pathname.slice(`/${key}`.length) || "/";
   if (key === "web-ui" && forwardPath === "/app-edit") res.removeHeader("x-frame-options");

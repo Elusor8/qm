@@ -13,6 +13,7 @@ import { envKey } from "../src/credentials/connector-token.ts";
 import type { TurnRequest } from "../src/types.ts";
 import { fakeSprites } from "./support/auto-fake-sprites.ts";
 import { testConfig } from "./support/test-config.ts";
+import { mintPortalIdentity, PORTAL_IDENTITY_HEADER } from "../plugins/chassis/src/portal-identity.ts";
 
 const CATALOG_HOSTS = Object.values(PROVIDERS).flatMap((p) => p.hosts);
 
@@ -118,7 +119,9 @@ test("empty-token guard — an adapter returning no access token fails the conne
       { provider: "google", principalId: "U1", redirectUri: `${base}/v1/connectors/oauth/google/callback` },
       { secret: SECRET },
     );
-    const res = await fetch(`${base}/v1/connectors/oauth/google/callback?code=c&state=${encodeURIComponent(state)}`);
+    const res = await fetch(`${base}/v1/connectors/oauth/google/callback?code=c&state=${encodeURIComponent(state)}`, {
+      headers: { [PORTAL_IDENTITY_HEADER]: mintPortalIdentity({ p: "U1", exp: Date.now() + 60_000 }, SECRET) },
+    });
     assert.equal(res.status, 400);
     assert.match(await res.text(), /empty access token/);
     assert.equal(
