@@ -239,7 +239,7 @@ test("init --target aws scaffolds the full hosted topology, Terraform, and the o
     assert.deepEqual(config.services, ["core", "slack", "web-ui", "admin", "portal", "auth"]);
     assert.equal(config.env.core?.HARNESS, "pi");
     assert.equal(config.env.core?.AWS_DEPLOY_IMAGE, "acme-qm-sandbox");
-    assert.equal(config.env.core?.AWS_PUBLIC_ORIGIN_URL, "http://replace-with-alb-hostname");
+    assert.equal(config.env.core?.AWS_PUBLIC_ORIGIN_URL, "https://replace-with-origin-hostname");
     assert.equal(config.env.slack?.SLACK_IDENTITY_EMAIL, "1");
     assert.equal(config.sandbox, undefined);
     assert.equal(config.aws?.cluster, "acme-qm");

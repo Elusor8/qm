@@ -8,6 +8,7 @@ locals {
   ingress_services           = { for name, service in var.services : name => service if contains(local.public_service_names, name) }
   direct_path_services       = local.has_portal ? {} : { core = ["/v1/*"] }
   alb_name                   = "${substr(var.cluster_name, 0, 23)}-${substr(sha1(var.cluster_name), 0, 8)}"
+  origin_domain_name         = var.origin_domain_name == "" ? aws_lb.this.dns_name : var.origin_domain_name
   service_security_groups    = [aws_security_group.services.id]
   default_task_role_arn      = aws_iam_role.task.arn
   core_task_role_arn         = aws_iam_role.core_task.arn
@@ -76,8 +77,8 @@ resource "aws_security_group" "alb" {
   name   = "${var.cluster_name}-alb"
   vpc_id = local.vpc_id
   ingress {
-    from_port       = 80
-    to_port         = 80
+    from_port       = 443
+    to_port         = 443
     protocol        = "tcp"
     prefix_list_ids = [data.aws_ec2_managed_prefix_list.cloudfront.id]
   }
@@ -731,13 +732,13 @@ resource "aws_cloudfront_distribution" "portal" {
   comment         = var.cluster_name
 
   origin {
-    domain_name = aws_lb.this.dns_name
+    domain_name = local.origin_domain_name
     origin_id   = "portal-alb"
 
     custom_origin_config {
       http_port              = 80
       https_port             = 443
-      origin_protocol_policy = "http-only"
+      origin_protocol_policy = "https-only"
       origin_ssl_protocols   = ["TLSv1.2"]
     }
   }
@@ -765,6 +766,13 @@ resource "aws_cloudfront_distribution" "portal" {
 
   viewer_certificate {
     cloudfront_default_certificate = true
+  }
+
+  lifecycle {
+    precondition {
+      condition     = (var.certificate_arn == "") == (var.origin_domain_name == "")
+      error_message = "certificate_arn and origin_domain_name must be set together: CloudFront reaches the ALB only over HTTPS at origin_domain_name, which certificate_arn must cover"
+    }
   }
 
   tags = local.tags

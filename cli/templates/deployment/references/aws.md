@@ -31,8 +31,12 @@ terraform -chdir=infra plan -out=qm.tfplan
 terraform -chdir=infra apply qm.tfplan
 ```
 
-Set `publicUrl`, `env.core.AWS_PUBLIC_ORIGIN_URL`, and `aws.deployRoleArn` from
-the Terraform outputs. Finish `npm exec qm -- setup .`, render again, and apply.
+CloudFront reaches the ALB only over HTTPS. Point an origin hostname's DNS at the
+`alb_hostname` output, issue an ACM certificate for it in the stack's region, and
+set `certificate_arn` and `origin_domain_name` in `infra/terraform.tfvars`. Set
+`publicUrl` to `https://<cloudfront_hostname>`, `env.core.AWS_PUBLIC_ORIGIN_URL`
+to `https://<origin_domain_name>`, and `aws.deployRoleArn` from the Terraform
+outputs. Finish `npm exec qm -- setup .`, render again, and apply.
 
 ## Publish the agent computer and deploy
 

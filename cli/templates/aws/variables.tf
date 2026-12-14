@@ -52,6 +52,14 @@ variable "certificate_arn" {
     error_message = "certificate_arn must be an ACM certificate ARN in the configured AWS partition"
   }
 }
+variable "origin_domain_name" {
+  type    = string
+  default = ""
+  validation {
+    condition     = var.origin_domain_name == "" || can(regex("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.origin_domain_name))
+    error_message = "origin_domain_name must be empty or a lowercase DNS hostname covered by certificate_arn"
+  }
+}
 variable "db_name" {
   type    = string
   default = "qm"
