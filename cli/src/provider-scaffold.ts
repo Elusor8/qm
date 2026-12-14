@@ -113,9 +113,12 @@ const AWS_AGENTS_APPENDIX = `
 2. Run \`npm exec qm -- infra render\`, review the result, then run
    \`terraform -chdir=infra init && terraform -chdir=infra apply\`. This creates
    inert ECS services, RDS, CloudFront, an ALB origin restricted to CloudFront,
-   and the MicroVM roles. Set \`publicUrl\` to
-   \`https://<cloudfront_hostname>\` and
-   \`env.core.AWS_PUBLIC_ORIGIN_URL\` to \`http://<alb_hostname>\`.
+   and the MicroVM roles. CloudFront reaches the ALB only over HTTPS, so pick an
+   origin hostname, point its DNS (CNAME or alias) at \`<alb_hostname>\`, issue an
+   ACM certificate for it in the stack's region, set \`certificate_arn\` and
+   \`origin_domain_name\` in \`infra/terraform.tfvars\`, and apply again. Set
+   \`publicUrl\` to \`https://<cloudfront_hostname>\` and
+   \`env.core.AWS_PUBLIC_ORIGIN_URL\` to \`https://<origin_domain_name>\`.
 3. Sign-in is handled by the built-in \`auth\` broker: set
    \`env.auth.AUTH_ALLOWED_EMAIL_DOMAIN\` (or leave it out and supply
    \`AUTH_ALLOWED_EMAILS\`), then run \`npm exec qm -- setup\` for the sender address
@@ -249,7 +252,7 @@ export const awsScaffold: ProviderScaffold = {
   },
 `,
       services: ["core", "slack", "web-ui", "admin", "portal", "auth"],
-      env: `{ "core": { "HARNESS": "pi", "AWS_DEPLOY_IMAGE": ${JSON.stringify(`${cluster}-sandbox`)}, "AWS_PUBLIC_ORIGIN_URL": "http://replace-with-alb-hostname" }, "slack": { "SLACK_IDENTITY_EMAIL": "1" }, "auth": { "AUTH_EMAIL_TRANSPORT": ${JSON.stringify(emailTransport)} } }`,
+      env: `{ "core": { "HARNESS": "pi", "AWS_DEPLOY_IMAGE": ${JSON.stringify(`${cluster}-sandbox`)}, "AWS_PUBLIC_ORIGIN_URL": "https://replace-with-origin-hostname" }, "slack": { "SLACK_IDENTITY_EMAIL": "1" }, "auth": { "AUTH_EMAIL_TRANSPORT": ${JSON.stringify(emailTransport)} } }`,
       secretEnv: `,
 
   // The initial admin seed is kept in the provider secret store, never in config.

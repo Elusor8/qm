@@ -29,6 +29,7 @@ const OPERATOR_DEFAULTS: Record<string, string> = {
   github_repository: "replace-me/repository",
   github_ref: "refs/heads/main",
   certificate_arn: "",
+  origin_domain_name: "",
 };
 
 export function declaredVariables(variablesTf: string): string[] {

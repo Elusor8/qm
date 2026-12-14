@@ -285,8 +285,30 @@ test("AWS module terminates public TLS at CloudFront independently of the ALB or
   const listener = mainTf.match(/resource "aws_lb_listener" "public" \{([\s\S]*?)\n\}/)?.[1] ?? "";
   const edge = mainTf.match(/resource "aws_cloudfront_distribution" "portal" \{([\s\S]*?)\n\}/)?.[1] ?? "";
   assert.match(listener, /port\s*=\s*var\.certificate_arn == "" \? 80 : 443/);
-  assert.match(edge, /domain_name\s*=\s*aws_lb\.this\.dns_name/);
+  assert.match(edge, /domain_name\s*=\s*local\.origin_domain_name/);
+  assert.match(
+    mainTf,
+    /origin_domain_name\s*=\s*var\.origin_domain_name == "" \? aws_lb\.this\.dns_name : var\.origin_domain_name/,
+  );
   assert.match(edge, /cloudfront_default_certificate\s*=\s*true/);
+});
+
+test("CloudFront never carries viewer cookies or Authorization to the ALB in cleartext", () => {
+  const edge = mainTf.match(/resource "aws_cloudfront_distribution" "portal" \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const albIngress = mainTf.match(/resource "aws_security_group" "alb" \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const policies = [...edge.matchAll(/origin_protocol_policy\s*=\s*"([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(policies.length > 0);
+  assert.deepEqual(new Set(policies), new Set(["https-only"]));
+  assert.match(edge, /condition\s*=\s*\(var\.certificate_arn == ""\) == \(var\.origin_domain_name == ""\)/);
+  assert.match(albIngress, /from_port\s*=\s*443\s+to_port\s*=\s*443\s+protocol\s*=\s*"tcp"\s+prefix_list_ids/);
+  assert.doesNotMatch(albIngress, /from_port\s*=\s*80\b/);
+});
+
+test("fresh tfvars leave the TLS origin pair unset and re-render preserves it", () => {
+  const first = terraformVars(config, "", declared);
+  assert.match(first, /origin_domain_name\s*= ""/);
+  const edited = first.replace(/origin_domain_name\s+= ""/, 'origin_domain_name  = "origin.acme.example"');
+  assert.match(terraformVars(config, edited, declared), /origin_domain_name {2,}= "origin\.acme\.example"/);
 });
 
 test("AWS module reuses account OIDC, guards account and passes configured task roles", () => {
