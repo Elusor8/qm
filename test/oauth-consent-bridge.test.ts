@@ -17,8 +17,10 @@ import {
   CONTROL_PLANE_AUD,
 } from "../src/auth/capability-token.ts";
 import { testConfig } from "./support/test-config.ts";
+import { mintPortalIdentity, PORTAL_IDENTITY_HEADER } from "../plugins/chassis/src/portal-identity.ts";
 
 const SECRET = "consent-bridge-secret".repeat(3);
+const asU1 = () => ({ [PORTAL_IDENTITY_HEADER]: mintPortalIdentity({ p: "U1", exp: Date.now() + 60_000 }, SECRET) });
 const oauthEnv = { GOOGLE_OAUTH_CLIENT_ID: "gid", GOOGLE_OAUTH_CLIENT_SECRET: "gsecret" } as NodeJS.ProcessEnv;
 
 function start(
@@ -130,7 +132,7 @@ test("mint → intended teammate redeems → callback connects them; the link is
     );
 
     const cb = `/v1/connectors/oauth/google/callback?code=code-1&state=${encodeURIComponent(consent.searchParams.get("state") ?? "")}`;
-    const cbRes = await fetch(`${srv.base}${cb}`, { redirect: "manual" });
+    const cbRes = await fetch(`${srv.base}${cb}`, { headers: asU1(), redirect: "manual" });
     assert.equal(cbRes.status, 302);
     assert.match(cbRes.headers.get("location") ?? "", /^\/connectors\?connector=google&status=connected/);
     assert.equal(exchanged, 1);
@@ -218,7 +220,7 @@ test("connecting from a channel never re-grants a previously private connector",
     assert.equal(decision.status, "authorize");
     const state = new URL(decision.authorizeUrl).searchParams.get("state") ?? "";
     const cb = `/v1/connectors/oauth/google/callback?code=code-1&state=${encodeURIComponent(state)}`;
-    assert.equal((await fetch(`${srv.base}${cb}`, { redirect: "manual" })).status, 302);
+    assert.equal((await fetch(`${srv.base}${cb}`, { headers: asU1(), redirect: "manual" })).status, 302);
     assert.equal(await srv.built.connectorTokens.connectorAccessToken("gmail.googleapis.com", "U1"), "at-google");
     assert.equal((await srv.built.keychain!.materializeStanding("channel:C9")).length, 0);
   } finally {
@@ -260,7 +262,7 @@ test("on an API-only host (no PUBLIC_WEB_URL) the callback does NOT default to t
     };
     const consent = new URL(decision.authorizeUrl);
     const cb = `/v1/connectors/oauth/google/callback?code=code-1&state=${encodeURIComponent(consent.searchParams.get("state") ?? "")}`;
-    const cbRes = await fetch(`${srv.base}${cb}`, { redirect: "manual" });
+    const cbRes = await fetch(`${srv.base}${cb}`, { headers: asU1(), redirect: "manual" });
     assert.equal(cbRes.status, 200);
     const body = (await cbRes.json()) as { ok: boolean; provider: string };
     assert.equal(body.ok, true);

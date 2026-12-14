@@ -11,6 +11,7 @@ import { buildApp, type BuiltApp } from "../src/wiring.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
 import { PROVIDERS, type FetchLike } from "../src/connectors/oauth.ts";
 import { testConfig } from "./support/test-config.ts";
+import { mintPortalIdentity, PORTAL_IDENTITY_HEADER } from "../plugins/chassis/src/portal-identity.ts";
 
 const SECRET = "oauth-route-test-secret".repeat(3);
 const oauthEnv = {
@@ -46,7 +47,7 @@ function start(fetchImpl: FetchLike): { base: string; built: BuiltApp; close: ()
   return { base, built, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
 
-test("OAuth start, unsigned callback, status, and revoke are principal-bound", async () => {
+test("OAuth start, starter-only callback, status, and revoke are principal-bound", async () => {
   let exchanged = false;
   const fetchImpl: FetchLike = async (url, init) => {
     exchanged = true;
@@ -74,10 +75,19 @@ test("OAuth start, unsigned callback, status, and revoke are principal-bound", a
     assert.equal(consent.searchParams.get("client_id"), "gid");
 
     const callbackPath = `/v1/connectors/oauth/google/callback?code=code-123&state=${encodeURIComponent(state)}`;
-    const callbackRes = await fetch(`${srv.base}${callbackPath}`);
+    const asPrincipal = (p: string) => ({
+      headers: { [PORTAL_IDENTITY_HEADER]: mintPortalIdentity({ p, exp: Date.now() + 60_000 }, SECRET) },
+    });
+    for (const foreign of [{}, asPrincipal("U2")]) {
+      const transferred = await fetch(`${srv.base}${callbackPath}`, foreign);
+      assert.equal(transferred.status, 400);
+      assert.match(((await transferred.json()) as { message: string }).message, /person who started/);
+      assert.equal(exchanged, false);
+    }
+    const callbackRes = await fetch(`${srv.base}${callbackPath}`, asPrincipal("U1"));
     assert.equal(callbackRes.status, 200);
     assert.equal(exchanged, true);
-    const replay = await fetch(`${srv.base}${callbackPath}`);
+    const replay = await fetch(`${srv.base}${callbackPath}`, asPrincipal("U1"));
     assert.equal(replay.status, 400);
     assert.match(((await replay.json()) as { message: string }).message, /already used/);
     assert.equal(await srv.built.connectorTokens.connectorAccessToken("gmail.googleapis.com", "U1"), "at-google");

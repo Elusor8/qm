@@ -2489,7 +2489,11 @@ const routeRequest = async (req: IncomingMessage, res: ServerResponse) => {
     const corePath = `/v1/connectors/oauth/${encodeURIComponent(provider)}/callback${url.search}`;
     let ok: boolean;
     try {
-      const r = await fetch(`${CORE}${corePath}`, { redirect: "manual" });
+      const portalTok = portalTokenStore.getStore();
+      const r = await fetch(`${CORE}${corePath}`, {
+        headers: portalTok ? { [PORTAL_IDENTITY_HEADER]: portalTok } : {},
+        redirect: "manual",
+      });
       ok = r.status >= 200 && r.status < 300;
     } catch {
       ok = false;
