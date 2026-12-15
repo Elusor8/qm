@@ -29,8 +29,6 @@ export function createMirror(deps: {
   externalParticipantsEnabled(): Promise<boolean>;
 }): Mirror {
   const { core, ids, directory, externalParticipantsEnabled } = deps;
-  const ambientRoomGate = new Map<string, { allowed: boolean; at: number }>();
-
   async function pushSurfaceEvents(events: IngestEvent[]): Promise<void> {
     if (!events.length) return;
     try {
@@ -80,6 +78,17 @@ export function createMirror(deps: {
     return { text: resolveMentionsInText(text, (id) => names.get(id)), mentions: Object.fromEntries(names) };
   }
 
+  async function roomIsAllInternal(client: any, container: string, kind: "channel" | "dm" | "group"): Promise<boolean> {
+    const info = kind === "group" ? undefined : await directory.getChannelInfo(client, container);
+    if (kind !== "group" && !info) return false;
+    const rosters = await directory.allInternalRosters(client, [{ id: container, ...(info ? { info } : {}) }], {
+      plural: "ambient rooms",
+      authz: "ambient-work",
+      item: "room",
+    });
+    return rosters.has(container);
+  }
+
   async function mirrorMessageEvent(
     m: any,
     client: any,
@@ -91,20 +100,7 @@ export function createMirror(deps: {
     const type = m.channel_type;
     if (!opts.kind && type !== "channel" && type !== "group" && type !== "mpim") return;
     const kind = opts.kind ?? (type === "mpim" ? "group" : "channel");
-    if (!(await externalParticipantsEnabled())) {
-      let gate = ambientRoomGate.get(container);
-      if (!gate || Date.now() - gate.at > 5_000) {
-        const info = kind === "group" ? undefined : await directory.getChannelInfo(client, container);
-        const rosters = await directory.allInternalRosters(client, [{ id: container, ...(info ? { info } : {}) }], {
-          plural: "ambient rooms",
-          authz: "ambient-work",
-          item: "room",
-        });
-        gate = { allowed: rosters.has(container), at: Date.now() };
-        ambientRoomGate.set(container, gate);
-      }
-      if (!gate.allowed) return;
-    }
+    if (!(await externalParticipantsEnabled()) && !(await roomIsAllInternal(client, container, kind))) return;
     const raw = messageWithForwardedContent(m).text;
     const { text, mentions } = await resolveTextMentions(client, decodeSlackEntities(raw));
     await pushSurfaceEvents([
