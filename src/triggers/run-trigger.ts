@@ -110,23 +110,19 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
   const isScopeShared = spec.runAs === "scopeShared";
   const currentMembers = await deps.currentScopeMembers?.(spec.ownerScopeId);
   const members = currentMembers ?? spec.members ?? [];
-  let actorId = spec.owner;
-  if (isScopeFloor) {
-    const internalMembers = members.filter(
-      (m) => m.type === "internal" && deps.identity.classify(m.id).type === "internal",
-    );
-    if (internalMembers.length === 0) {
-      return { authzFailed: true, ran: false, note: "scopeFloor cron has no internal members left" };
-    }
-    if (!internalMembers.some((m) => samePerson(m.id, spec.owner))) actorId = internalMembers[0]!.id;
-  } else {
-    const owner = deps.identity.classify(spec.owner);
-    if (owner.type !== "internal") {
-      return { authzFailed: true, ran: false, note: "owner is no longer an internal principal" };
-    }
-    if (isScopeShared && currentMembers && !currentMembers.some((member) => samePerson(member.id, spec.owner))) {
-      return { authzFailed: true, ran: false, note: "scopeShared owner is no longer a current scope member" };
-    }
+  const actorId = spec.owner;
+  if (deps.identity.classify(actorId).type !== "internal") {
+    return { authzFailed: true, ran: false, note: "owner is no longer an internal principal" };
+  }
+  if (isScopeFloor && !members.some((m) => m.type === "internal" && deps.identity.classify(m.id).type === "internal")) {
+    return { authzFailed: true, ran: false, note: "scopeFloor cron has no internal members left" };
+  }
+  if (
+    (isScopeFloor || isScopeShared) &&
+    currentMembers &&
+    !currentMembers.some((member) => samePerson(member.id, actorId))
+  ) {
+    return { authzFailed: true, ran: false, note: `${spec.runAs} owner is no longer a current scope member` };
   }
 
   const audience =

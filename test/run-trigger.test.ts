@@ -253,3 +253,62 @@ describe("runTrigger: an autonomous cron does NOT go live (it may be conditional
     assert.equal((await d.deliveries.pending("slack")).length, 1, "core delivers the cron reply via the enqueue path");
   });
 });
+
+describe("runTrigger: a scopeFloor fire never substitutes another member for a departed owner", () => {
+  for (const ownerScopeId of [scopeId("channel", "C-private"), scopeId("group", "G1")]) {
+    it(`fails closed without running when the owner left ${ownerScopeId}`, async () => {
+      const requests: TurnRequest[] = [];
+      const d: TriggerDeps = {
+        ...deps(async (request) => {
+          requests.push(request);
+          return { status: "ok", reply: "done" };
+        }),
+        currentScopeMembers: async () => [
+          { id: "U2", type: "internal" },
+          { id: "U3", type: "internal" },
+        ],
+      };
+      const out = await runTrigger(d, {
+        owner: "U1",
+        ownerScopeId,
+        input: "run the task",
+        fireKey: `cron:departed:${ownerScopeId}`,
+        surface: "cron",
+        runAs: "scopeFloor",
+        members: [
+          { id: "U1", type: "internal" },
+          { id: "U2", type: "internal" },
+          { id: "U3", type: "internal" },
+        ],
+      });
+      assert.equal(out.authzFailed, true);
+      assert.equal(out.ran, false);
+      assert.equal(requests.length, 0);
+    });
+  }
+
+  it("runs as the owner while the owner is still a current member", async () => {
+    const requests: TurnRequest[] = [];
+    const d: TriggerDeps = {
+      ...deps(async (request) => {
+        requests.push(request);
+        return { status: "ok", reply: "done" };
+      }),
+      currentScopeMembers: async () => [
+        { id: "U2", type: "internal" },
+        { id: "U1", type: "internal" },
+      ],
+    };
+    const out = await runTrigger(d, {
+      owner: "U1",
+      ownerScopeId: scopeId("channel", "C-private"),
+      input: "run the task",
+      fireKey: "cron:present",
+      surface: "cron",
+      runAs: "scopeFloor",
+    });
+    assert.equal(out.authzFailed, false);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.actor.externalId, "U1");
+  });
+});
