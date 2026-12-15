@@ -101,6 +101,14 @@ export function createDirectory(deps: {
   const MAX_PRIVATE_CHANNELS = deps.maxPrivateChannels ?? Infinity;
   const userCache = createUserCache(deps.userCacheTtlMs ? { ttlMs: deps.userCacheTtlMs } : {});
 
+  const guestChannelIds = new Set<string>();
+  const channelRow = (channel: ChannelRef): ChannelRow => ({
+    channelId: channel.id,
+    name: channel.name,
+    ...(channel.info.is_private ? { isPrivate: true } : {}),
+    ...(isExternallyShared(channel.info) || guestChannelIds.has(channel.id) ? { isExternal: true } : {}),
+  });
+
   let userSnapshot: UserSnapshot | undefined;
   let userSnapshotInFlight: Promise<UserSnapshot> | undefined;
 
@@ -261,12 +269,6 @@ export function createDirectory(deps: {
     channelRevocations: ChannelMembershipRow[];
   }> {
     const refs = [...publicChannels, ...privateChannels];
-    const channels = refs.map((channel) => ({
-      channelId: channel.id,
-      name: channel.name,
-      ...(channel.info.is_private ? { isPrivate: true } : {}),
-      ...(isExternallyShared(channel.info) ? { isExternal: true } : {}),
-    }));
     const channelMembers: ChannelMembershipRow[] = [];
     const channelRosterIds: string[] = [];
     const channelRevocations = [...invalidations].flatMap(([channelId, principalIds]) =>
@@ -280,6 +282,8 @@ export function createDirectory(deps: {
     });
     for (const channel of refs) {
       const roster = rosters.get(channel.id);
+      if (roster?.actors.some((actor) => actor.isExternalGuest)) guestChannelIds.add(channel.id);
+      else if (roster) guestChannelIds.delete(channel.id);
       const internalIds = roster && internalChannelMembers(roster.actors, roster.complete);
       if (!internalIds) continue;
       const revoked = invalidations.get(channel.id);
@@ -288,7 +292,7 @@ export function createDirectory(deps: {
         if (!revoked?.has(principalId)) channelMembers.push({ channelId: channel.id, principalId });
       }
     }
-    return { channels, channelMembers, channelRosterIds, channelRevocations };
+    return { channels: refs.map(channelRow), channelMembers, channelRosterIds, channelRevocations };
   }
 
   async function listBotGroupDms(client: any): Promise<string[]> {
@@ -369,12 +373,7 @@ export function createDirectory(deps: {
         listed.privateChannels.filter((channel) => targetChannelIds.has(channel.id)),
         invalidations,
       );
-      const channels = listedChannels.map((channel) => ({
-        channelId: channel.id,
-        name: channel.name,
-        ...(channel.info.is_private ? { isPrivate: true } : {}),
-        ...(isExternallyShared(channel.info) ? { isExternal: true } : {}),
-      }));
+      const channels = listedChannels.map(channelRow);
       if (privateChannelsCache) {
         const refreshed = new Set(computed.channelRosterIds);
         privateChannelsCache.channels = channels;

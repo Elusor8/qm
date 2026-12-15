@@ -1,4 +1,4 @@
-import type { ActorAssertion, TurnRequest } from "../types.ts";
+import { scopeId, type ActorAssertion, type TurnRequest } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
 import type { OrchestratorInput } from "../core/orchestrator.ts";
 import { samePerson } from "../directory/person.ts";
@@ -208,9 +208,10 @@ export function createAmbientHelpers(deps: AppDeps, app: App) {
     batch: AmbientBatch,
     threadRef: string,
     audience: ActorAssertion[],
+    publishMembers?: ActorAssertion[],
   ): TurnRequest["conversation"] {
-    const roster: Pick<TurnRequest["conversation"], "audience" | "publishMembers"> = audience.length
-      ? { audience, publishMembers: audience }
+    const roster: Pick<TurnRequest["conversation"], "audience" | "publishMembers"> = publishMembers
+      ? { audience, publishMembers }
       : { audience };
     return batch.kind === "group"
       ? { kind: "group" as const, threadRef, channelRef: batch.container, isMpim: true, ...roster }
@@ -228,22 +229,33 @@ export function createAmbientHelpers(deps: AppDeps, app: App) {
     }));
   }
 
+  async function externalParticipantsAllowed(batch: AmbientBatch): Promise<boolean> {
+    if (batch.surface !== "slack" || !deps.config) return false;
+    return deps.config
+      .getExternalSlackParticipantsDurable(scopeId("org", orgIdOf()))
+      .catch(swallowAs("ambient: external participants flag", false));
+  }
+
   async function spawnAmbientWorker(batch: AmbientBatch, decision: AmbientDecision): Promise<void> {
     const latestTs = batch.messages.reduce((max, m) => (m.ts > max ? m.ts : max), "");
     const threadRef = `${batch.surface}:${batch.container}:ambient:${latestTs}`;
+    const roster = await conversationAudience(batch);
+    if (!roster && !(await externalParticipantsAllowed(batch))) {
+      console.error(`[ambient] wake skipped: room has no complete internal roster (container=${batch.container})`);
+      return;
+    }
     let solicited = await solicitedAsker(batch, decision);
-    let audience: ActorAssertion[] = [];
     if (solicited) {
       const askerId = solicited.member.principalId;
-      const resolved = await conversationAudience(batch);
-      if (!resolved?.some((member) => samePerson(member.externalId, askerId))) {
+      if (!roster?.some((member) => samePerson(member.externalId, askerId))) {
         console.error(`[ambient] solicited wake has no complete roster (container=${batch.container})`);
         solicited = undefined;
-      } else {
-        audience = resolved;
       }
     }
-    const conversation = workerConversation(batch, threadRef, audience);
+    const conversation =
+      solicited && roster
+        ? workerConversation(batch, threadRef, roster, roster)
+        : workerConversation(batch, threadRef, roster ?? []);
     if (decision.askedBy && !solicited)
       console.error(
         `[ambient] solicited wake degraded to proactive (asked_by=${decision.askedBy}, container=${batch.container})`,

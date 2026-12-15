@@ -21,7 +21,7 @@ const DIRECTIVE = [
 
 test("exemplar (piratey X-link): the worker gets the standing order verbatim and threads its reply under the trigger", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ap-exemplar-pirate-"));
-  const built = buildApp(testConfig({ dataDir }));
+  const built = withInternalRooms(buildApp(testConfig({ dataDir })));
   built.runtime.start();
   try {
     const container = "C-pirate";
@@ -71,3 +71,12 @@ test("exemplar (piratey X-link): the worker gets the standing order verbatim and
     await built.runtime.stop();
   }
 });
+
+function withInternalRooms<T extends ReturnType<typeof buildApp>>(built: T): T {
+  const conversationMembers = built.directory.conversationMembers.bind(built.directory);
+  built.directory.conversationMembers = async (kind, id) =>
+    (await conversationMembers(kind, id)) ?? [
+      { principalId: "room-member@acme.com", displayName: "Room member", type: "internal" },
+    ];
+  return built;
+}

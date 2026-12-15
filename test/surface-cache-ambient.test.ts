@@ -17,7 +17,16 @@ async function listFull(store: any, opts?: any): Promise<any[]> {
 
 function freshApp() {
   const dataDir = mkdtempSync(join(tmpdir(), "ap-surfcache-"));
-  return buildApp(testConfig({ dataDir }));
+  return withInternalRooms(buildApp(testConfig({ dataDir })));
+}
+
+function withInternalRooms<T extends ReturnType<typeof buildApp>>(built: T): T {
+  const conversationMembers = built.directory.conversationMembers.bind(built.directory);
+  built.directory.conversationMembers = async (kind, id) =>
+    (await conversationMembers(kind, id)) ?? [
+      { principalId: "room-member@acme.com", displayName: "Room member", type: "internal" },
+    ];
+  return built;
 }
 
 async function pollDeliveries(
@@ -366,7 +375,9 @@ test("mirror read interface: ingest is queryable by search + readMessages + acti
 
 test("dev debug footer: a surfaceTools reply carries an admin session deep-link (SURFACE_DEBUG_FOOTER)", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ap-footer-"));
-  const built = buildApp(testConfig({ dataDir, surfaceDebugFooter: true, publicWebUrl: "https://portal.test" }));
+  const built = withInternalRooms(
+    buildApp(testConfig({ dataDir, surfaceDebugFooter: true, publicWebUrl: "https://portal.test" })),
+  );
   built.runtime.start();
   try {
     const container = "C-footer";
@@ -390,7 +401,7 @@ test("dev debug footer: a surfaceTools reply carries an admin session deep-link 
 
 test("no debug footer when SURFACE_DEBUG_FOOTER is off (prod default)", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "ap-nofooter-"));
-  const built = buildApp(testConfig({ dataDir, publicWebUrl: "https://portal.test" }));
+  const built = withInternalRooms(buildApp(testConfig({ dataDir, publicWebUrl: "https://portal.test" })));
   built.runtime.start();
   try {
     await built.app.setChannelPolicy("C-nf", "", "U-admin", undefined, undefined, true);
