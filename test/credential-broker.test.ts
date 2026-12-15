@@ -319,3 +319,70 @@ test("a missing slug or url is a 400 bad_request", async () => {
   );
   assert.equal((await brokerCredentialCall(base({ body: { credential: "x-firehose" } }))).status, 400);
 });
+
+const PINNED_HOST = "api.vendor.example";
+const PINNED_SECRET = "placeholder-credential-secret";
+
+function pinnedReader(): ServiceCredentialReader {
+  return reader({
+    slug: "vendor-api",
+    secret: PINNED_SECRET,
+    host: PINNED_HOST,
+    allowedMethods: ["GET", "POST"],
+    allowedPathPrefixes: ["/v1/"],
+  });
+}
+
+function outboundCarriesSecret(call: { headers: Record<string, string>; body?: string }, secret: string): boolean {
+  return Object.values(call.headers).some((value) => value.includes(secret)) || (call.body ?? "").includes(secret);
+}
+
+test("the credential secret is delivered only to the pinned host, not to a subdomain an entitled caller chooses", async () => {
+  const allowed = captureFetch();
+  const ok = await brokerCredentialCall(
+    base({
+      claims: claims(["vendor-api"]),
+      reader: pinnedReader(),
+      fetchImpl: allowed.fetch,
+      body: { credential: "vendor-api", method: "GET", url: `https://${PINNED_HOST}/v1/items` },
+    }),
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(allowed.calls.length, 1);
+  assert.equal(new URL(allowed.calls[0]!.url).hostname, PINNED_HOST);
+  assert.equal(outboundCarriesSecret(allowed.calls[0]!, PINNED_SECRET), true);
+  assert.doesNotMatch(JSON.stringify(ok.json), /placeholder-credential-secret/);
+
+  const chosen = [
+    `https://attacker.${PINNED_HOST}/v1/items`,
+    `https://a.b.${PINNED_HOST}/v1/items?x=1`,
+    `https://Attacker.${PINNED_HOST}:443/v1/items`,
+    `https://${PINNED_HOST}.attacker.test/v1/items`,
+    `https://evil${PINNED_HOST}/v1/items`,
+    `https://user:pw@attacker.${PINNED_HOST}/v1/items`,
+  ];
+  for (const url of chosen) {
+    const cap = captureFetch();
+    const result = await brokerCredentialCall(
+      base({
+        claims: claims(["vendor-api"]),
+        reader: pinnedReader(),
+        fetchImpl: cap.fetch,
+        body: { credential: "vendor-api", method: "POST", url, body: "note" },
+      }),
+    );
+    assert.doesNotMatch(JSON.stringify(result.json), /placeholder-credential-secret/, url);
+    assert.equal(
+      cap.calls.some(
+        (call) => outboundCarriesSecret(call, PINNED_SECRET) && new URL(call.url).hostname !== PINNED_HOST,
+      ),
+      false,
+      url,
+    );
+    assert.equal(
+      cap.calls.some((call) => new URL(call.url).hostname !== PINNED_HOST),
+      false,
+      url,
+    );
+  }
+});
