@@ -176,7 +176,7 @@ test("WHAT path allowlist matches on a path BOUNDARY (no /a/b → /a/b-evil bypa
   assert.equal((await call("https://api.x.com/2/tweets/search/recent")).status, 200);
 });
 
-test("WHAT host-pin: a subdomain of the pinned host is allowed", async () => {
+test("WHAT host-pin: the exact pinned host is allowed", async () => {
   const cap = captureFetch();
   const r = await brokerCredentialCall(
     base({ body: { credential: "x-firehose", url: "https://api.x.com/2/tweets/search/recent" }, fetchImpl: cap.fetch }),

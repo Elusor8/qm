@@ -46,9 +46,7 @@ const ALLOWED_CALLER_HEADERS = new Set(["accept", "accept-language", "content-ty
 const MAX_RESPONSE_BYTES = 5_000_000;
 
 function brokerHostMatches(requestHost: string, pinnedHost: string): boolean {
-  const h = requestHost.toLowerCase();
-  const p = pinnedHost.toLowerCase();
-  return h === p || h.endsWith(`.${p}`);
+  return !!pinnedHost && requestHost.toLowerCase() === pinnedHost.toLowerCase();
 }
 
 /**
