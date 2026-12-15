@@ -440,7 +440,7 @@ test("a scopeFloor cron fires with the member snapshot as the turn audience (flo
   assert.deepEqual(aud, ["U1", "U2", "U3"]);
 });
 
-test("a scopeFloor cron survives the creator leaving — runs as a remaining internal member", async () => {
+test("a scopeFloor cron whose creator was deactivated disables instead of running as a remaining member", async () => {
   const { crons, calls, scheduler, identity } = harness();
   const cron = await crons.create({
     schedule: { everyMs: 1000 },
@@ -453,9 +453,8 @@ test("a scopeFloor cron survives the creator leaving — runs as a remaining int
   });
   await identity.deactivate("U1");
   await scheduler.runNow(cron.id);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.actor.externalId, "U2");
-  assert.equal((await crons.get(cron.id))?.enabled, true);
+  assert.equal(calls.length, 0);
+  assert.equal((await crons.get(cron.id))?.enabled, false);
 });
 
 test("a scopeFloor cron with no internal members left fails closed (disabled, nothing runs)", async () => {
@@ -901,7 +900,7 @@ test("a calendar cron uses the scheduled instant for a missed tick idempotency k
   assert.equal(stored?.nextFireAt, Date.parse("2026-06-19T16:00:00.000Z"));
 });
 
-test("a scopeFloor fallback actor is never a non-internal (Slack-Connect) member", async () => {
+test("a scopeFloor cron always runs as its owner, never as another member", async () => {
   const { crons, calls, scheduler } = harness();
   const cron = await crons.create({
     schedule: { everyMs: 1000 },
@@ -914,7 +913,7 @@ test("a scopeFloor fallback actor is never a non-internal (Slack-Connect) member
   });
   await scheduler.runNow(cron.id);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.actor.externalId, "U2", "the Slack-Connect member must not be picked as the actor");
+  assert.equal(calls[0]?.actor.externalId, "U1");
 });
 
 test("a scopeFloor cron whose only members are non-internal fails closed", async () => {

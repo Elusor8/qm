@@ -115,9 +115,12 @@ describe("runTrigger: scopeShared unions the owner's keychain into the scope run
     assert.equal(seen.length, 0);
   });
 
-  it("scopeFloor refreshes its audience and re-actors to a current member", async () => {
+  it("scopeFloor refreshes its audience and keeps the owner as the actor", async () => {
     const { deps, seen } = captureDeps();
-    const current = [{ id: "U3", type: "internal" as const }];
+    const current = [
+      { id: "U-owner", type: "internal" as const },
+      { id: "U3", type: "internal" as const },
+    ];
     deps.currentScopeMembers = async () => current;
     const out = await runTrigger(deps, {
       owner: "U-owner",
@@ -129,11 +132,28 @@ describe("runTrigger: scopeShared unions the owner's keychain into the scope run
       members,
     });
     assert.equal(out.ran, true);
-    assert.equal(seen[0]!.actor.externalId, "U3");
+    assert.equal(seen[0]!.actor.externalId, "U-owner");
     assert.deepEqual(
       seen[0]!.conversation.audience?.map((member) => member.externalId),
-      ["U3"],
+      ["U-owner", "U3"],
     );
+  });
+
+  it("scopeFloor fails closed instead of re-actoring when the owner left the scope", async () => {
+    const { deps, seen } = captureDeps();
+    deps.currentScopeMembers = async () => [{ id: "U3", type: "internal" as const }];
+    const out = await runTrigger(deps, {
+      owner: "U-owner",
+      ownerScopeId: scopeId("channel", "C-eng"),
+      input: "x",
+      fireKey: "floor-departed",
+      surface: "cron",
+      runAs: "scopeFloor",
+      members,
+    });
+    assert.equal(out.authzFailed, true);
+    assert.equal(out.ran, false);
+    assert.equal(seen.length, 0);
   });
 });
 
