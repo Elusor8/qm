@@ -776,6 +776,80 @@ async function readStreamBody(stream?: NodeJS.ReadableStream): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+test("broker route: an entitled caller cannot aim the pinned credential at a subdomain", async () => {
+  const calls: Array<{ url: string; headers: Record<string, string>; body?: string }> = [];
+  const srv = startBroker(async (url, init) => {
+    calls.push({
+      url,
+      headers: init.headers,
+      ...(init.body !== undefined ? { body: init.body } : {}),
+    });
+    return { status: 200, contentType: "text/plain", text: async () => "upstream-ok" };
+  });
+  const pinned = "api.vendor.example";
+  const secret = "placeholder-credential-secret";
+  try {
+    await srv.built.serviceCreds.setServiceCredential("org:default-org", {
+      slug: "vendor-api",
+      name: "Vendor API",
+      secret,
+      host: pinned,
+      allowedMethods: ["GET", "POST"],
+      allowedPathPrefixes: ["/v1/"],
+    });
+    const token = await brokerToken(["vendor-api"]);
+    const exact = await broker(srv.base, token, {
+      credential: "vendor-api",
+      method: "GET",
+      url: `https://${pinned}/v1/items`,
+    });
+    assert.equal(exact.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(new URL(calls[0]!.url).hostname, pinned);
+    assert.equal(
+      Object.values(calls[0]!.headers).some((value) => value.includes(secret)),
+      true,
+    );
+    assert.doesNotMatch(JSON.stringify(await exact.json()), /placeholder-credential-secret/);
+
+    const chosen = [
+      `https://attacker.${pinned}/v1/items`,
+      `https://a.b.${pinned}/v1/items`,
+      `https://Attacker.${pinned}:443/v1/items`,
+      `https://${pinned}.attacker.test/v1/items`,
+      `https://not${pinned}/v1/items`,
+    ];
+    for (const url of chosen) {
+      const before = calls.length;
+      const res = await broker(srv.base, token, {
+        credential: "vendor-api",
+        method: "POST",
+        url,
+        body: "note",
+      });
+      const text = await res.text();
+      assert.doesNotMatch(text, /placeholder-credential-secret/, url);
+      const fresh = calls.slice(before);
+      assert.equal(
+        fresh.some(
+          (call) =>
+            new URL(call.url).hostname !== pinned &&
+            (Object.values(call.headers).some((value) => value.includes(secret)) || (call.body ?? "").includes(secret)),
+        ),
+        false,
+        url,
+      );
+      assert.equal(
+        fresh.some((call) => new URL(call.url).hostname !== pinned),
+        false,
+        url,
+      );
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
 test("broker route: a credential-broker token uses the secret by proxy; usage is recorded", async () => {
   const calls: Array<{ url: string; headers: Record<string, string> }> = [];
   const srv = startBroker(async (url, init) => {
