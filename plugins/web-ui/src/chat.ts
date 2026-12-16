@@ -165,6 +165,7 @@ export function createChatSurface(
     inheritedExpanded: false,
     inheritedLoaded: false,
   };
+  installMarkdownSanitizer(() => chatState.scopeId);
   const forkOriginController = createForkOriginController({
     state: chatState,
     load: async () => {
