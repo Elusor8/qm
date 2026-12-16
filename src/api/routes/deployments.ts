@@ -12,7 +12,7 @@ import { basename, dirname } from "node:path";
 import { deploymentView, type App, type DeployInput } from "../app.ts";
 import { errMessage } from "../../util/errors.ts";
 import { resolveBranding } from "../../resolution/branding.ts";
-import { canonicalPayload, escapeHtml, sendJson, verifyOrReject } from "../http.ts";
+import { canonicalPayload, escapeHtml, PayloadTooLargeError, readBodyBytes, sendJson, verifyOrReject } from "../http.ts";
 import { verifyPortalIdentity, PORTAL_IDENTITY_HEADER } from "../../auth/portal-identity.ts";
 import { audit, authorizeAdmin, isObj, orgScope } from "./shared.ts";
 import { parseScopeId, scopeId, type Permission } from "../../types.ts";
@@ -129,6 +129,7 @@ const GATEWAY_AUTH_HEADERS = [
 ];
 
 const PROXY_BUFFER_MAX_BYTES = 10_000_000;
+const DEPLOY_GIT_BODY_MAX_BYTES = 50_000_000;
 const AGENT_FETCH_DEFAULT_MAX_BYTES = 256 * 1024;
 const AGENT_FETCH_MAX_BYTES = 1024 * 1024;
 const AGENT_FETCH_TIMEOUT_MS = 10_000;
@@ -473,20 +474,14 @@ async function proxyReach(
     ...reach.endpoint.proxyHeaders,
   };
   if (/(?:^|,)\s*chunked\s*$/i.test(String(req.headers["transfer-encoding"] ?? ""))) {
-    const chunks: Buffer[] = [];
-    let size = 0;
     try {
-      for await (const chunk of req) {
-        size += (chunk as Buffer).length;
-        if (size > PROXY_BUFFER_MAX_BYTES)
-          return sendJson(res, 413, { error: "payload_too_large", message: "request body too large" });
-        chunks.push(chunk as Buffer);
-      }
-    } catch {
+      bufferedBody = await readBodyBytes(req, PROXY_BUFFER_MAX_BYTES);
+    } catch (e) {
+      if (e instanceof PayloadTooLargeError)
+        return sendJson(res, 413, { error: "payload_too_large", message: "request body too large" });
       res.destroy();
       return;
     }
-    bufferedBody = Buffer.concat(chunks);
     headers["content-length"] = String(bufferedBody.length);
   }
   if (res.destroyed) return;
@@ -973,12 +968,6 @@ function rejectGitAuth(res: BaseCtx["res"], message = "deployment git token requ
   res.end(JSON.stringify({ error: "unauthorized", message }));
 }
 
-async function readRequestBytes(req: BaseCtx["req"]): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(Buffer.from(chunk as Buffer));
-  return Buffer.concat(chunks);
-}
-
 function gitQueryString(url: URL): string {
   const qs = new URLSearchParams(url.searchParams);
   qs.delete("token");
@@ -1081,7 +1070,7 @@ async function serveDeploymentGit(ctx: BaseCtx): Promise<void> {
   const repoPath = await ctx.app.deploymentGitRepoPath(parts.id);
   if (!repoPath) return sendJson(ctx.res, 404, { error: "not_found" });
   try {
-    const body = ctx.method === "POST" ? await readRequestBytes(ctx.req) : Buffer.alloc(0);
+    const body = ctx.method === "POST" ? await readBodyBytes(ctx.req, DEPLOY_GIT_BODY_MAX_BYTES) : Buffer.alloc(0);
     const runBackend = () =>
       runGitHttpBackend({
         repoPath,
@@ -1116,6 +1105,8 @@ async function serveDeploymentGit(ctx: BaseCtx): Promise<void> {
     ctx.res.writeHead(result.status, result.headers);
     ctx.res.end(result.body);
   } catch (e) {
+    if (e instanceof PayloadTooLargeError)
+      return sendJson(ctx.res, 413, { error: "payload_too_large", message: "deployment git request body too large" });
     console.error("[deploy-git] request failed:", errMessage(e));
     return sendJson(ctx.res, 500, { error: "git_failed", message: "deployment git request failed" });
   }
