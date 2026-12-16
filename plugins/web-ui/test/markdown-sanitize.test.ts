@@ -36,7 +36,17 @@ test("strips every script-bearing vector marked would otherwise pass through", (
 
 test("turns sandbox workspace links into real file-library downloads", () => {
   const out = render("[download](sandbox:/home/sprite/workspace/reports/interview-list.csv)");
-  assert.match(out, /href="\/api\/files\/by-name\/content\?name=interview-list\.csv"/);
+  assert.match(out, /href="\/api\/files\/workspace\/content\?path=reports%2Finterview-list\.csv"/);
+  const scoped = sanitize(
+    rewriteSandboxFileLinks(
+      marked.parse("[download](sandbox:/home/sprite/workspace/reports/interview-list.csv)", { async: false }),
+      "channel:C1",
+    ),
+  );
+  assert.match(
+    scoped,
+    /href="\/api\/files\/workspace\/content\?path=reports%2Finterview-list\.csv&amp;scope=channel%3AC1"/,
+  );
 });
 
 test("preserves ordinary links (target=_blank), code fences, and inline PNG images", () => {

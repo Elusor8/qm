@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, extname, join, normalize } from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { LRUCache } from "lru-cache";
 import {
   signedHeaders,
@@ -160,6 +160,10 @@ interface ViteDevServer {
 }
 
 type CreateViteServer = (opts: Record<string, unknown>) => Promise<ViteDevServer>;
+
+function workspaceArtifactId(scope: string, path: string): string {
+  return createHash("sha256").update(`${scope}:${path}:out:0`).digest("hex").slice(0, 32);
+}
 
 function relay(res: ServerResponse, r: { status: number; text: string }): void {
   res.writeHead(r.status, { "content-type": "application/json", "x-content-type-options": "nosniff" });
@@ -1353,38 +1357,17 @@ const apiRoutes: readonly WebRoute[] = [
   },
   {
     method: "GET",
-    path: "/api/files/by-name/content",
+    path: "/api/files/workspace/content",
     handle: async (c) => {
       const { res, url, user } = c;
-      const name = url.searchParams.get("name")?.trim();
-      if (!name) return json(res, 400, { error: "bad_request", message: "name required" });
-      let cursor: string | undefined;
-      let match: { id: string; createdAt: number } | undefined;
-      for (let page = 0; page < 50; page++) {
-        const qs = new URLSearchParams({ viewer: user, limit: "200" });
-        if (cursor) qs.set("cursor", cursor);
-        const listed = await coreFetch("GET", `/v1/files?${qs.toString()}`);
-        if (listed.status !== 200) return relay(res, listed);
-        let body: {
-          owned?: Array<{ id?: string; name?: string; createdAt?: number; openable?: boolean }>;
-          shared?: Array<{ id?: string; name?: string; createdAt?: number; openable?: boolean }>;
-          nextCursor?: string;
-        };
-        try {
-          body = JSON.parse(listed.text) as typeof body;
-        } catch {
-          return json(res, 502, { error: "upstream_error" });
-        }
-        for (const file of [...(body.owned ?? []), ...(body.shared ?? [])]) {
-          if (file.name !== name || file.openable === false || typeof file.id !== "string") continue;
-          const createdAt = typeof file.createdAt === "number" ? file.createdAt : 0;
-          if (!match || createdAt > match.createdAt) match = { id: file.id, createdAt };
-        }
-        cursor = body.nextCursor;
-        if (!cursor) break;
+      const path = url.searchParams.get("path") ?? "";
+      const scope = url.searchParams.get("scope") || `personal:${user}`;
+      const segments = path.split("/");
+      if (!/^[a-z]+:./.test(scope) || segments.some((s) => !s || s === "." || s === "..")) {
+        return json(res, 400, { error: "bad_request", message: "workspace path and conversation scope required" });
       }
-      if (!match) return json(res, 404, { error: "not_found" });
-      res.writeHead(302, { location: `/api/files/${encodeURIComponent(match.id)}/content` });
+      const id = workspaceArtifactId(scope, path);
+      res.writeHead(302, { location: `/api/files/${encodeURIComponent(id)}/content` });
       return res.end();
     },
   },
