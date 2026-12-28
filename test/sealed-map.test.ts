@@ -118,6 +118,20 @@ test("a secret sealed under another key reads as missing without hiding the othe
   assert.equal((await backing.get("crm"))?.bearerToken, JSON.parse(before).bearerToken, "the sealed value is kept");
 });
 
+test("one malformed stored credential does not stop the other rows from being read or sealed", async () => {
+  const backing = createMemoryMap<McpServer>();
+  await backing.put(
+    "broken",
+    server({ id: "broken", auth: "bearer", bearerToken: { odd: true } as unknown as string }),
+  );
+  await backing.put("crm", bearerServer);
+  const sealed = createSealedMap(backing, mapMcpServerSecrets, key);
+  assert.equal(await sealed.sealExisting(), 1);
+  assert.ok(!JSON.stringify(await backing.all()).includes(BEARER));
+  assert.equal((await sealed.entries()).length, 2);
+  assert.deepEqual(await sealed.get("crm"), bearerServer);
+});
+
 test("a webhook whose secret no longer opens works again once it is registered again", async () => {
   const backing = createMemoryMap<Webhook>();
   const before = await createWebhookStore(createSealedMap(backing, mapWebhookSecrets, otherKey)).create(hook);

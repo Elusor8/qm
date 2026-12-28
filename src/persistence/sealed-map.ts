@@ -11,10 +11,10 @@ export interface SealedMap<T> extends DurableMap<T> {
 }
 
 export function createSealedMap<T>(backing: DurableMap<T>, mapSecrets: MapSecrets<T>, key: SecretKey): SealedMap<T> {
-  const isSealed = (secret: string) => secret.startsWith(SEALED_PREFIX);
+  const isPlaintext = (secret: unknown) => typeof secret === "string" && !secret.startsWith(SEALED_PREFIX);
   const sealSecret = (secret: string) => `${SEALED_PREFIX}${encryptSecret(secret, key)}`;
   const openSecret = (secret: string): string | undefined => {
-    if (!isSealed(secret)) return secret;
+    if (typeof secret !== "string" || isPlaintext(secret)) return secret;
     try {
       return decryptSecret(secret.slice(SEALED_PREFIX.length), key);
     } catch (error) {
@@ -40,12 +40,12 @@ export function createSealedMap<T>(backing: DurableMap<T>, mapSecrets: MapSecret
       for (const [id, value] of await backing.entries()) {
         let hasPlaintext = false;
         mapSecrets(value, (secret) => {
-          hasPlaintext ||= !isSealed(secret);
+          hasPlaintext ||= isPlaintext(secret);
           return secret;
         });
         if (!hasPlaintext) continue;
         await backing.update!(id, (current) =>
-          mapSecrets(current, (secret) => (isSealed(secret) ? secret : sealSecret(secret))),
+          mapSecrets(current, (secret) => (isPlaintext(secret) ? sealSecret(secret) : secret)),
         );
         sealed += 1;
       }

@@ -383,17 +383,23 @@ test("pg map: the app itself seals webhook secrets and connector tokens, old row
   await built.mcpServers.put(connector("sealed-new", newToken));
   const newHook = await built.webhooks.create(hook(newSigning));
   try {
-    assert.ok((await column()).includes(oldToken) && (await column()).includes(oldSigning));
+    const beforeSweep = await column();
+    assert.ok(beforeSweep.includes(oldToken) && beforeSweep.includes(oldSigning));
+    assert.ok(!beforeSweep.includes(newToken) && !beforeSweep.includes(newSigning), "new rows are never stored plain");
     built.storedSecretSealer.start(50);
     const stored = await sealedWithin5s();
     for (const secret of secrets) assert.ok(!stored.includes(secret));
 
     await map<McpServer>("mcp_servers").put("sealed-late", connector("sealed-late", oldToken));
     assert.ok(!(await sealedWithin5s()).includes(oldToken), "a row an older instance writes later is sealed too");
-    assert.equal((await built.mcpServers.get("sealed-old"))?.bearerToken, oldToken);
-    assert.equal((await built.mcpServers.get("sealed-new"))?.bearerToken, newToken);
-    assert.equal((await built.webhooks.get(oldHook.id))?.verification.secret, oldSigning);
-    assert.equal((await built.webhooks.get(newHook.id))?.verification.secret, newSigning);
+    const restarted = buildApp(testConfig({ databaseUrl: ownSchema.href }));
+    for (const app of [built, restarted]) {
+      assert.equal((await app.mcpServers.get("sealed-old"))?.bearerToken, oldToken);
+      assert.equal((await app.mcpServers.get("sealed-new"))?.bearerToken, newToken);
+      assert.equal((await app.webhooks.get(oldHook.id))?.verification.secret, oldSigning);
+      assert.equal((await app.webhooks.get(newHook.id))?.verification.secret, newSigning);
+    }
+    await restarted.runtime.stop();
   } finally {
     built.storedSecretSealer.stop();
     await built.runtime.stop();
