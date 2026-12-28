@@ -388,6 +388,23 @@ test("every part is screened while the screener answers, however many batches th
   assert.deepEqual(flagged, { decision: "strict", reason: "last part" });
 });
 
+test("a slow screener cannot run past the time it is given, even inside one long file", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 15_000 });
+  let screened = 0;
+  const verdict = await screenParts(
+    TEN_PARTS,
+    async () => {
+      if (screened++ % 4 === 0) t.mock.timers.setTime(Date.now() + 11_000);
+      return { decision: "auto" };
+    },
+    Date.now() + 20_000,
+  );
+  assert.equal(screened, 8);
+  assert.equal(verdict.decision, "strict");
+  assert.match(verdict.reason ?? "", /ran out of time/);
+});
+
 test("a missed part ends the screening only once the screener has been slow", async (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });

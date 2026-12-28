@@ -28,9 +28,9 @@ export const oversizeVerdict = (): SecurityScreenVerdict => ({
 
 export const ATTACHMENT_SCREEN_BUDGET_MS = 120_000;
 
-export const lateAttachmentVerdict = (): SecurityScreenVerdict => ({
+const lateVerdict = (): SecurityScreenVerdict => ({
   decision: "strict",
-  reason: "the security screen ran out of time before reaching this file",
+  reason: "the security screen ran out of time before reading all of it",
 });
 
 const SCREEN_BATCH = 4;
@@ -40,10 +40,12 @@ export function createPayloadPartScreener(deps: Pick<OrchestratorDeps, "security
   return async function screenPayloadParts(
     payloads: readonly string[],
     classify: (payload: string) => Promise<SecurityScreenVerdict | undefined>,
+    withholdAfter = Infinity,
   ): Promise<SecurityScreenVerdict> {
     const startedAt = Date.now();
     let unscreened: SecurityScreenVerdict | undefined;
     for (let start = 0; start < payloads.length; start += SCREEN_BATCH) {
+      if (Date.now() >= withholdAfter) return lateVerdict();
       for (const verdict of await Promise.all(payloads.slice(start, start + SCREEN_BATCH).map(classify))) {
         if (verdict?.decision === "strict") return verdict;
         if (!verdict || verdict.unscreened) unscreened ??= verdict ?? unscreenedVerdict();

@@ -168,7 +168,6 @@ import { createCompaction } from "./orchestrator/compaction.ts";
 import {
   ATTACHMENT_SCREEN_BUDGET_MS,
   createPayloadPartScreener,
-  lateAttachmentVerdict,
   createSecurityClassifier,
   oversizeVerdict,
 } from "./orchestrator/security-screen.ts";
@@ -2073,7 +2072,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           },
         });
 
-        let attachmentScreenStartedAt: number | undefined;
+        let withholdFilesAfter: number | undefined;
         const inbound =
           input.attachments?.length && !strictReadOnly
             ? await materializeInbound(
@@ -2086,10 +2085,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                 securityPolicy.inboundScreening === "external" &&
                   (deps.securityScreener || deps.harness.models.screenSecurity)
                   ? async ({ content }) => {
-                      attachmentScreenStartedAt ??= Date.now();
-                      if (Date.now() - attachmentScreenStartedAt >= ATTACHMENT_SCREEN_BUDGET_MS) {
-                        return lateAttachmentVerdict();
-                      }
+                      withholdFilesAfter ??= Date.now() + ATTACHMENT_SCREEN_BUDGET_MS;
                       const payloads = securityScreenPayloads({
                         surface: "attachment",
                         text: "",
@@ -2097,12 +2093,15 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                         securityScreenData: content,
                       });
                       if (!payloads) return oversizeVerdict();
-                      return screenPayloadParts(payloads, (part) =>
-                        classifySecurityData(part, actor.id, scopeId, undefined, {
-                          hook: "tool_response",
-                          surface: "inbound_file",
-                          origin: input.origin.kind,
-                        }),
+                      return screenPayloadParts(
+                        payloads,
+                        (part) =>
+                          classifySecurityData(part, actor.id, scopeId, undefined, {
+                            hook: "tool_response",
+                            surface: "inbound_file",
+                            origin: input.origin.kind,
+                          }),
+                        withholdFilesAfter,
                       );
                     }
                   : undefined,
