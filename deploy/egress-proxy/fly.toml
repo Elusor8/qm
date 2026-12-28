@@ -9,7 +9,8 @@
 # direct egress on 443/80 — i.e. ~all real egress — stays fully blocked.
 app = "qm-egress-proxy"
 primary_region = "sjc"
-
+kill_signal = "SIGTERM"
+kill_timeout = "10s"
 
 [[services]]
   internal_port = 48080
@@ -30,6 +31,3 @@ primary_region = "sjc"
 [[vm]]
   size = "shared-cpu-1x"
   memory = "512mb"
-
-kill_signal = "SIGTERM"
-kill_timeout = "10s"

@@ -179,7 +179,7 @@ test("--only rejects a name that is neither a service nor a plugin (before any F
   );
 });
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { flyPinSandbox, flyRollback, flySecretsPush } from "../src/backends/fly.ts";
 
 function fakeFly(dir: string, script: string): { log: string; restore: () => void } {
@@ -595,6 +595,19 @@ test("the auth app gets time to finish a sign-in email when its machine is stopp
   const topLevel = derivedTomlFor(config, "auth", repoRoot).split(/^\s*\[/m)[0]!;
   assert.match(topLevel, /^kill_signal = "SIGTERM"$/m);
   assert.match(topLevel, /^kill_timeout = "30s"$/m);
+});
+
+test("no fly.toml hides its shutdown signal or time limit below a [table] line", () => {
+  // There they belong to that table, and Fly falls back to SIGINT and 5 seconds.
+  const files = [
+    ...readdirSync(join(repoRoot, "cli/templates/fly")).map((name) => `cli/templates/fly/${name}`),
+    ...readdirSync(join(repoRoot, "deploy")).map((name) => `deploy/${name}/fly.toml`),
+  ].filter((file) => file.endsWith(".toml") && existsSync(join(repoRoot, file)));
+  const hidden = files.filter((file) =>
+    /^\s*\[[\s\S]*^\s*kill_(signal|timeout)\b/m.test(readFileSync(join(repoRoot, file), "utf8")),
+  );
+  // Core's time limit is still to be decided (ELU-502).
+  assert.deepEqual(hidden.sort(), ["cli/templates/fly/core.toml", "deploy/core/fly.toml"]);
 });
 
 interface IdleCase {

@@ -1,5 +1,7 @@
 app = "qm-web-ui"
 primary_region = "sjc"
+kill_signal = "SIGTERM"
+kill_timeout = "10s"
 
 [env]
   QM_DEPLOYMENT_ID = "qm-v2:personal:acme:qm"
@@ -24,9 +26,6 @@ primary_region = "sjc"
 [[vm]]
   size = "shared-cpu-1x"
   memory = "2gb"
-
-kill_signal = "SIGTERM"
-kill_timeout = "10s"
 
 [checks]
   [checks.health]
