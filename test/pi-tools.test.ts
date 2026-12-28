@@ -735,6 +735,49 @@ const countedScreens = (
   };
 };
 
+test("a very long external result is screened as the agent will see it, not refused for its original length", async () => {
+  const external = {
+    ...fakeToolContext(),
+    async readThread() {
+      return { ok: true, messages: [{ author: "Coworker", text: "x".repeat(250_000) }] };
+    },
+  };
+  let screened = "";
+  const ref: ToolContextRef = {
+    current: external,
+    emit: () => {},
+    scopeLabel: "channel:C1",
+    async screenExternalContent({ content }) {
+      screened = content;
+      return { decision: "auto" };
+    },
+  };
+  const output = (await call(surfaceTool(ref), { action: "read_thread" })) as { content: Array<{ text: string }> };
+  assert.equal(screened.length, 100_000);
+  assert.equal(output.content[0]!.text, screened);
+});
+
+test("an unscreened external result that is cut short reports its full length, not the cut one", async () => {
+  const ref: ToolContextRef = {
+    current: {
+      ...fakeToolContext(),
+      async readThread() {
+        return { ok: true, messages: [{ author: "Coworker", text: "x".repeat(250_000) }] };
+      },
+    },
+    emit: () => {},
+    scopeLabel: "channel:C1",
+    async screenExternalContent() {
+      return { decision: "auto", unscreened: true };
+    },
+  };
+  const output = (await call(surfaceTool(ref), { action: "read_thread" })) as { content: Array<{ text: string }> };
+  const text = output.content[0]!.text;
+  assert.match(text, /NOT security-screened/);
+  assert.ok(Number(/full result was (\d+) chars/.exec(text)?.[1]) > 250_000);
+  assert.ok(text.length <= 100_000);
+});
+
 const mcpLookupTool = (ref: ToolContextRef) => {
   const t = createPiTools(ref, {
     mcpTools: () => [

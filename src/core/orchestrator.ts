@@ -59,9 +59,10 @@ import type { GapWork, HarnessLlmRequestRecord, HarnessTurnResult } from "../har
 import { forModelContext, isHumanOnlyEntry } from "../harness/context-compaction.ts";
 import {
   renderSecurityPolicyPrompt,
-  securityScreenPayload,
+  MAX_SCREENED_CONTENT_CHARS,
+  securityScreenPayloads,
   toolResultScreenLabel,
-  toolResultScreenPayload,
+  toolResultScreenPayloads,
   UNSCREENED_REASON,
   unscreenedNotice,
 } from "../security/security-posture.ts";
@@ -164,7 +165,12 @@ import {
   renderStandingObligations,
 } from "./orchestrator/prompt-blocks.ts";
 import { createCompaction } from "./orchestrator/compaction.ts";
-import { createSecurityClassifier } from "./orchestrator/security-screen.ts";
+import {
+  ATTACHMENT_SCREEN_BUDGET_MS,
+  createPayloadPartScreener,
+  createSecurityClassifier,
+  oversizeVerdict,
+} from "./orchestrator/security-screen.ts";
 import { createTurnSandboxes } from "./orchestrator/sandboxes.ts";
 import { createSurfaceToolDeps, type SpineState } from "./orchestrator/surface-tools.ts";
 
@@ -266,6 +272,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   }
 
   const classifySecurityData = createSecurityClassifier(deps);
+  const screenPayloadParts = createPayloadPartScreener(deps);
 
   async function generateAndStoreTitle(
     sessionId: string,
@@ -339,24 +346,27 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       if (!(await deps.rateLimiter.check(actor.id)).allowed) return block("rate-limited");
       if (deps.budget && !(await deps.budget.check(actor.id)).allowed) return block("over-budget");
       if (securitySteersInFlight.has(conversation.threadRef)) return block("steer-in-flight");
-      const bounded = securityScreenPayload({
+      const payloads = securityScreenPayloads({
         surface: "external",
         text: "",
         triggered: true,
         securityScreenData: payload,
       });
-      if (!bounded || bounded.truncated) return block("oversize-input");
+      if (!payloads) return block("oversize-input");
+      if (!payloads.length) return block("empty-input");
       securitySteersInFlight.add(conversation.threadRef);
-      const verdict = await classifySecurityData(
-        bounded.content,
-        actor.id,
-        scopeLabel,
-        sessionId
-          ? async (rec, signal) => {
-              await deps.sessions.recordLlmRequest(sessionId, { ...rec, scopeLabel }, signal);
-            }
-          : undefined,
-        { hook: "user_input", surface: "steer", origin: "ambient" },
+      const verdict = await screenPayloadParts(payloads, (part) =>
+        classifySecurityData(
+          part,
+          actor.id,
+          scopeLabel,
+          sessionId
+            ? async (rec, signal) => {
+                await deps.sessions.recordLlmRequest(sessionId, { ...rec, scopeLabel }, signal);
+              }
+            : undefined,
+          { hook: "user_input", surface: "steer", origin: "ambient" },
+        ),
       ).finally(() => securitySteersInFlight.delete(conversation.threadRef));
       if (verdict?.decision === "auto") {
         if (!verdict.unscreened) return "allow";
@@ -614,32 +624,30 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
             ...(input.inboundNotes ?? []).map((note) => ({ source: "inbound-file-note", content: note })),
           ]
         : [];
-      const screenPayload = screenInbound
-        ? securityScreenPayload({
+      const screenPayloads = screenInbound
+        ? securityScreenPayloads({
             ...input,
             ...turnOriginRequestFields(input.origin),
             overheard: [],
             externalPromptData,
           })
-        : null;
+        : [];
       let flaggedScreenedInput: { reason: string; sources: string[] } | undefined;
       let inputUnscreened = false;
-      if (screenPayload || hasUnscreenableAttachment) {
-        const canScreenText =
-          !!screenPayload &&
-          !screenPayload.truncated &&
-          (!!deps.securityScreener || !!deps.harness.models.screenSecurity);
-        const verdict = canScreenText
-          ? await classifySecurityData(screenPayload!.content, actor.id, scopeId, recordScreenRequest, {
+      if (!screenPayloads || screenPayloads.length || hasUnscreenableAttachment) {
+        const hasScreener = !!deps.securityScreener || !!deps.harness.models.screenSecurity;
+        let verdict = screenPayloads ? undefined : oversizeVerdict();
+        if (screenPayloads?.length && hasScreener)
+          verdict = await screenPayloadParts(screenPayloads, (part) =>
+            classifySecurityData(part, actor.id, scopeId, recordScreenRequest, {
               hook: "user_input",
               surface: input.surface,
               origin: input.origin.kind,
-            })
-          : undefined;
-        let unscreenableCause: "unscreenable-attachment" | "oversize-input" | "no-screener" | undefined;
-        if (hasUnscreenableAttachment || !screenPayload) unscreenableCause = "unscreenable-attachment";
-        else if (screenPayload.truncated) unscreenableCause = "oversize-input";
-        else if (!deps.securityScreener && !deps.harness.models.screenSecurity) unscreenableCause = "no-screener";
+            }),
+          );
+        let unscreenableCause: "unscreenable-attachment" | "no-screener" | undefined;
+        if (hasUnscreenableAttachment) unscreenableCause = "unscreenable-attachment";
+        else if (!hasScreener) unscreenableCause = "no-screener";
         if (verdict?.decision === "strict") {
           const sources = externalPromptData.map((item) => item.source);
           flaggedScreenedInput = {
@@ -653,7 +661,11 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
             resource: input.surface ?? "unknown",
             scopeLabel: scopeId,
             status: "pending_approval",
-            detail: JSON.stringify({ cause: "strict-verdict", reason: flaggedScreenedInput.reason, source: sources }),
+            detail: JSON.stringify({
+              cause: screenPayloads ? "strict-verdict" : "oversize-input",
+              reason: flaggedScreenedInput.reason,
+              source: sources,
+            }),
           });
         } else if (unscreenableCause || verdict?.unscreened) {
           inputUnscreened = true;
@@ -1030,7 +1042,9 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       };
       const quarantineFullText = (payload: string): string => {
         const cleaned = payload.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim();
-        return cleaned.length > 16_000 ? `${cleaned.slice(0, 16_000)}…` : cleaned;
+        return cleaned.length > MAX_SCREENED_CONTENT_CHARS
+          ? `${cleaned.slice(0, MAX_SCREENED_CONTENT_CHARS)}… [first ${MAX_SCREENED_CONTENT_CHARS} of ${cleaned.length} characters shown]`
+          : cleaned;
       };
       const brokeredTools = deps.brokeredTools ?? [];
       const cutoverModes = new Map<string, DeviceFlowCutoverMode>();
@@ -2058,6 +2072,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           },
         });
 
+        let withholdFilesAfter: number | undefined;
         const inbound =
           input.attachments?.length && !strictReadOnly
             ? await materializeInbound(
@@ -2067,14 +2082,27 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                 blobTransfer,
                 fileRegistration,
                 turnInboxDir,
-                securityPolicy.inboundScreening === "external" &&
-                  (deps.securityScreener || deps.harness.models.screenSecurity)
-                  ? ({ content }) =>
-                      classifySecurityData(content, actor.id, scopeId, undefined, {
-                        hook: "tool_response",
-                        surface: "inbound_file",
-                        origin: input.origin.kind,
-                      })
+                securityPolicy.inboundScreening === "external"
+                  ? async ({ content }) => {
+                      withholdFilesAfter ??= Date.now() + ATTACHMENT_SCREEN_BUDGET_MS;
+                      const payloads = securityScreenPayloads({
+                        surface: "attachment",
+                        text: "",
+                        triggered: true,
+                        securityScreenData: content,
+                      });
+                      if (!payloads) return oversizeVerdict();
+                      return screenPayloadParts(
+                        payloads,
+                        (part) =>
+                          classifySecurityData(part, actor.id, scopeId, undefined, {
+                            hook: "tool_response",
+                            surface: "inbound_file",
+                            origin: input.origin.kind,
+                          }),
+                        withholdFilesAfter,
+                      );
+                    }
                   : undefined,
               )
             : { metas: [], images: [], tooMany: [], unavailable: [], blocked: [], unscreened: [] };
@@ -2485,16 +2513,17 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                     unscreenable: boolean,
                   ): Promise<boolean | "unscreened"> => {
                     const toolLabel = toolResultScreenLabel(tool);
-                    const bounded = unscreenable ? null : toolResultScreenPayload(tool, result);
-                    if (!unscreenable && bounded === null) return true;
-                    const verdict =
-                      bounded && !bounded.truncated
-                        ? await classifySecurityData(bounded.content, actor.id, scopeId, recordScreenRequest, {
-                            hook: "tool_response",
-                            surface: toolLabel,
-                            origin: input.origin.kind,
-                          })
-                        : undefined;
+                    const payloads = unscreenable ? [] : toolResultScreenPayloads(tool, result);
+                    if (!unscreenable && payloads?.length === 0) return true;
+                    let verdict = payloads ? undefined : oversizeVerdict();
+                    if (payloads?.length)
+                      verdict = await screenPayloadParts(payloads, (part) =>
+                        classifySecurityData(part, actor.id, scopeId, recordScreenRequest, {
+                          hook: "tool_response",
+                          surface: toolLabel,
+                          origin: input.origin.kind,
+                        }),
+                      );
                     if (verdict?.decision === "auto" && !verdict.unscreened) return true;
                     if (verdict?.decision === "strict") {
                       const releaseKey = `security-screen-release:${toolLabel}`;
@@ -2542,7 +2571,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                       scopeLabel: scopeId,
                       status: "allowed",
                       detail: JSON.stringify({
-                        reason: unscreenable || bounded?.truncated ? "unscreenable_payload" : UNSCREENED_REASON,
+                        reason: unscreenable ? "unscreenable_payload" : UNSCREENED_REASON,
                       }),
                     });
                     return "unscreened";
@@ -2558,14 +2587,22 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
             ...(securityPolicy.inboundScreening === "external" &&
             (deps.securityScreener || deps.harness.models.screenSecurity)
               ? {
-                  screenExternalContent: ({ content, tool }: { content: string; tool: string; source: string }) => {
-                    const bounded = toolResultScreenPayload(tool, content);
-                    return classifySecurityData(
-                      bounded && !bounded.truncated ? bounded.content : content,
-                      actor.id,
-                      scopeId,
-                      recordScreenRequest,
-                      { hook: "tool_response", surface: tool, origin: input.origin.kind },
+                  screenExternalContent: async ({
+                    content,
+                    tool,
+                  }: {
+                    content: string;
+                    tool: string;
+                    source: string;
+                  }) => {
+                    const payloads = toolResultScreenPayloads(tool, content);
+                    if (!payloads) return oversizeVerdict();
+                    return screenPayloadParts(payloads, (part) =>
+                      classifySecurityData(part, actor.id, scopeId, recordScreenRequest, {
+                        hook: "tool_response",
+                        surface: tool,
+                        origin: input.origin.kind,
+                      }),
                     );
                   },
                 }

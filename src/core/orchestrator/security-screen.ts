@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { ScopeId } from "../../types.ts";
 import type { TurnOrigin } from "../turn-origin.ts";
 import { runShadowScreen, type SecurityScreenHook } from "../../security/security-screener.ts";
-import { UNSCREENED_REASON, type SecurityScreenVerdict } from "../../security/security-posture.ts";
+import {
+  MAX_SCREENED_CONTENT_CHARS,
+  UNSCREENED_REASON,
+  type SecurityScreenVerdict,
+} from "../../security/security-posture.ts";
 import { estimateCostUsd } from "../../ratelimit/budget.ts";
 import type { HarnessLlmRequestRecord } from "../../harness/harness.ts";
 import { swallowAs } from "../../util/errors.ts";
@@ -16,6 +20,47 @@ const unscreenedVerdict = (): SecurityScreenVerdict => ({
   unscreened: true,
   reason: UNSCREENED_REASON,
 });
+
+export const oversizeVerdict = (): SecurityScreenVerdict => ({
+  decision: "strict",
+  reason: `too long for the security screen to read, over ${MAX_SCREENED_CONTENT_CHARS} characters`,
+});
+
+export const ATTACHMENT_SCREEN_BUDGET_MS = 120_000;
+
+const lateVerdict = (): SecurityScreenVerdict => ({
+  decision: "strict",
+  reason: "the security screen ran out of time before reading all of it",
+});
+
+const SCREEN_BATCH = 4;
+
+export function createPayloadPartScreener(deps: Pick<OrchestratorDeps, "securityScreenTimeoutMs">) {
+  const timeoutMs = deps.securityScreenTimeoutMs ?? DEFAULT_SECURITY_SCREEN_TIMEOUT_MS;
+  return async function screenPayloadParts(
+    payloads: readonly string[],
+    classify: (payload: string) => Promise<SecurityScreenVerdict | undefined>,
+    withholdAfter = Infinity,
+  ): Promise<SecurityScreenVerdict> {
+    let unscreened: SecurityScreenVerdict | undefined;
+    let timedOut = false;
+    const screenPart = async (payload: string): Promise<SecurityScreenVerdict> => {
+      const startedAt = Date.now();
+      const verdict = (await classify(payload)) ?? unscreenedVerdict();
+      if (verdict.unscreened && Date.now() - startedAt >= timeoutMs / 2) timedOut = true;
+      return verdict;
+    };
+    for (let start = 0; start < payloads.length; start += SCREEN_BATCH) {
+      if (Date.now() >= withholdAfter) return lateVerdict();
+      if (timedOut) break;
+      for (const verdict of await Promise.all(payloads.slice(start, start + SCREEN_BATCH).map(screenPart))) {
+        if (verdict.decision === "strict") return verdict;
+        if (verdict.unscreened) unscreened ??= verdict;
+      }
+    }
+    return unscreened ?? { decision: "auto" };
+  };
+}
 
 export type SecurityClassifier = (
   payload: string,

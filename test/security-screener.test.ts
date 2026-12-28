@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createPayloadPartScreener } from "../src/core/orchestrator/security-screen.ts";
 import { createSecurityScreenProxy, runShadowScreen } from "../src/security/security-screener.ts";
 
 test("the security screen proxy sends the neutral classifier contract and maps its scores", async () => {
@@ -367,4 +368,88 @@ test("the security screen proxy drops excess detached shadow work", async () => 
   await assert.rejects(screener.classify({ payload: "three", hook: "user_input" }), /shadow capacity reached/);
   release();
   await Promise.all([first, second]);
+});
+
+const TEN_PARTS = Array.from({ length: 10 }, (_, index) => `part ${index}`);
+
+test("every part is screened while the screener answers, however many batches that takes", async () => {
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  const screened: string[] = [];
+  const passed = await screenParts(TEN_PARTS, async (part) => {
+    screened.push(part);
+    return { decision: "auto" };
+  });
+  assert.deepEqual(passed, { decision: "auto" });
+  assert.deepEqual(screened, TEN_PARTS);
+
+  const flagged = await screenParts(TEN_PARTS, async (part) =>
+    part === "part 9" ? { decision: "strict", reason: "last part" } : { decision: "auto" },
+  );
+  assert.deepEqual(flagged, { decision: "strict", reason: "last part" });
+});
+
+test("a slow screener cannot run past the time it is given, even inside one long file", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 15_000 });
+  let screened = 0;
+  const verdict = await screenParts(
+    TEN_PARTS,
+    async () => {
+      if (screened++ % 4 === 0) t.mock.timers.setTime(Date.now() + 11_000);
+      return { decision: "auto" };
+    },
+    Date.now() + 20_000,
+  );
+  assert.equal(screened, 8);
+  assert.equal(verdict.decision, "strict");
+  assert.match(verdict.reason ?? "", /ran out of time/);
+});
+
+test("a missed part ends the screening only once the screener has been slow", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  const run = async (elapsedMs: number) => {
+    const screened: string[] = [];
+    const verdict = await screenParts(TEN_PARTS, async (part) => {
+      screened.push(part);
+      if (screened.length === 1) t.mock.timers.setTime(Date.now() + elapsedMs);
+      return part === "part 0" ? undefined : { decision: "auto" };
+    });
+    assert.equal(verdict.unscreened, true);
+    return screened.length;
+  };
+  assert.equal(await run(99), 4, "a timer that fires a moment early still counts as a timeout");
+  assert.equal(await run(10), 10, "one quick failure does not leave the rest unread");
+});
+
+test("a quick failure among slow answers does not leave the rest unread", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  for (const failing of ["part 0", "part 5"]) {
+    const screened: string[] = [];
+    const verdict = await screenParts(TEN_PARTS, async (part) => {
+      screened.push(part);
+      if (part === failing) return undefined;
+      await Promise.resolve();
+      if (screened.length % 4 === 0) t.mock.timers.setTime(Date.now() + 40);
+      return part === "part 9" ? { decision: "strict", reason: "last part" } : { decision: "auto" };
+    });
+    assert.deepEqual(verdict, { decision: "strict", reason: "last part" }, failing);
+    assert.deepEqual(screened, TEN_PARTS);
+  }
+});
+
+test("a file cut short by a timeout past its time is withheld, not let through", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  const verdict = await screenParts(
+    TEN_PARTS,
+    async (part) => {
+      if (part === "part 0") t.mock.timers.setTime(Date.now() + 100);
+      return part === "part 0" ? undefined : { decision: "auto" };
+    },
+    Date.now() + 50,
+  );
+  assert.equal(verdict.decision, "strict");
+  assert.match(verdict.reason ?? "", /ran out of time/);
 });

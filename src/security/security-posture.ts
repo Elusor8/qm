@@ -111,14 +111,20 @@ interface SecurityScreenInput {
 
 const DATA_BEARING_SURFACES = new Set(["monitor", "webhook"]);
 const MAX_SCREEN_CHARS = 16_000;
+export const MAX_SCREENED_CONTENT_CHARS = 200_000;
 
 export interface SecurityScreenPayload {
   content: string;
   truncated: boolean;
 }
 
-export function securityScreenPayload(input: SecurityScreenInput): SecurityScreenPayload | null {
-  const payloads: Array<{ source: string; content: string }> = [];
+interface SecurityScreenPart {
+  source: string;
+  content: string;
+}
+
+function securityScreenParts(input: SecurityScreenInput): SecurityScreenPart[] {
+  const payloads: SecurityScreenPart[] = [];
   if (
     input.triggered &&
     input.surface &&
@@ -136,31 +142,100 @@ export function securityScreenPayload(input: SecurityScreenInput): SecurityScree
     if (datum.content.trim()) payloads.push(datum);
   }
   const seen = new Set<string>();
-  const unique = payloads.filter((p) => {
+  return payloads.filter((p) => {
     const key = p.content.trim();
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
-  if (!unique.length) return null;
-  const serialized = JSON.stringify(unique);
+}
+
+function boundedPayload(parts: SecurityScreenPart[]): SecurityScreenPayload | null {
+  if (!parts.length) return null;
+  const serialized = JSON.stringify(parts);
   if (serialized.length <= MAX_SCREEN_CHARS) return { content: serialized, truncated: false };
   const marker = "\n...[security screen input truncated]...\n";
   const half = Math.floor((MAX_SCREEN_CHARS - marker.length) / 2);
   return { content: serialized.slice(0, half) + marker + serialized.slice(-half), truncated: true };
 }
 
+export function securityScreenPayload(input: SecurityScreenInput): SecurityScreenPayload | null {
+  return boundedPayload(securityScreenParts(input));
+}
+
+const SCREEN_CHUNK_CHARS = 7_500;
+const SCREEN_CHUNK_OVERLAP = 500;
+
+function boundedChunk(source: string, slice: string, out: string[]): void {
+  const payload = boundedPayload([{ source, content: slice }]);
+  if (!payload) return;
+  if (!payload.truncated || slice.length <= 1) {
+    out.push(payload.content);
+    return;
+  }
+  const mid = Math.ceil(slice.length / 2);
+  const overlap = Math.min(SCREEN_CHUNK_OVERLAP, Math.floor(slice.length / 4));
+  boundedChunk(source, slice.slice(0, mid + overlap), out);
+  boundedChunk(source, slice.slice(mid - overlap), out);
+}
+
+function chunksUnder(source: string, content: string): string[] {
+  const chunks: string[] = [];
+  const step = SCREEN_CHUNK_CHARS - SCREEN_CHUNK_OVERLAP;
+  for (let start = 0; start === 0 || start + SCREEN_CHUNK_OVERLAP < content.length; start += step) {
+    boundedChunk(source, content.slice(start, start + SCREEN_CHUNK_CHARS), chunks);
+  }
+  return chunks;
+}
+
+const CHUNK_LABEL_ROOM =
+  MAX_SCREEN_CHARS - Math.max(...chunksUnder("x", "\u0000".repeat(SCREEN_CHUNK_CHARS)).map((chunk) => chunk.length));
+
+function partChunks(part: SecurityScreenPart): string[] {
+  let source = part.source;
+  while (JSON.stringify(source).length > CHUNK_LABEL_ROOM) source = source.slice(0, source.length >> 1);
+  return chunksUnder(source, part.content);
+}
+
+export function securityScreenPayloads(input: SecurityScreenInput): string[] | null {
+  const parts = securityScreenParts(input);
+  if (parts.reduce((total, part) => total + part.content.length, 0) > MAX_SCREENED_CONTENT_CHARS) return null;
+  const chunks: string[] = [];
+  const groups: SecurityScreenPart[][] = [];
+  let group: SecurityScreenPart[] = [];
+  for (const part of parts) {
+    if (boundedPayload([part])?.truncated) {
+      chunks.push(...partChunks(part));
+    } else if (boundedPayload([...group, part])?.truncated) {
+      groups.push(group);
+      group = [part];
+    } else {
+      group.push(part);
+    }
+  }
+  groups.push(group);
+  return [...groups.flatMap((grouped) => boundedPayload(grouped)?.content ?? []), ...chunks];
+}
+
 export function toolResultScreenLabel(tool: string): string {
   return tool.replace(/[^A-Za-z0-9_-]/g, "_");
 }
 
-export function toolResultScreenPayload(tool: string, result: string): SecurityScreenPayload | null {
-  return securityScreenPayload({
+function toolResultScreenInput(tool: string, result: string): SecurityScreenInput {
+  return {
     surface: `tool_result:${toolResultScreenLabel(tool)}`,
     text: "",
     triggered: true,
     securityScreenData: result,
-  });
+  };
+}
+
+export function toolResultScreenPayload(tool: string, result: string): SecurityScreenPayload | null {
+  return securityScreenPayload(toolResultScreenInput(tool, result));
+}
+
+export function toolResultScreenPayloads(tool: string, result: string): string[] | null {
+  return securityScreenPayloads(toolResultScreenInput(tool, result));
 }
 
 export function renderSecurityPolicyPrompt(policy: ResolvedSecurityPolicy): string {
