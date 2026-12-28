@@ -481,7 +481,7 @@ function flyLiveSession(app: string, machineId: string): void {
   fly(["ssh", "console", "-a", app, "--machine", machineId, "--command", flyLiveSessionCommand(), "--quiet"]);
 }
 
-export function flyWakeCommand(app: string): string {
+function flyWakeCommand(app: string): string {
   return `node -e "fetch('http://${app}.flycast/healthz',{signal:AbortSignal.timeout(30000)}).then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))"`;
 }
 
