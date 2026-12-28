@@ -1,5 +1,7 @@
 app = "qm-egress-proxy-pub"
 primary_region = "sjc"
+kill_signal = "SIGTERM"
+kill_timeout = "10s"
 
 [build]
   dockerfile = "../egress-proxy/Dockerfile"
@@ -25,6 +27,3 @@ primary_region = "sjc"
 [[vm]]
   size = "shared-cpu-1x"
   memory = "512mb"
-
-kill_signal = "SIGTERM"
-kill_timeout = "10s"
