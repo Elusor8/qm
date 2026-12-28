@@ -623,14 +623,27 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       );
     },
 
-    async clearSecurityTaint(sessionId) {
-      const updated = await q(
-        "UPDATE session_entries SET payload = (payload::jsonb - 'securityTainted')::text " +
-          "WHERE session_id = $1 AND payload LIKE '%\"securityTainted\"%' RETURNING 1",
-        [sessionId],
-      );
-      if (updated.length > 0) return true;
-      return (await q("SELECT 1 FROM sessions WHERE id = $1", [sessionId])).length === 1;
+    async clearSecurityTaint(sessionId, heldRequestId) {
+      return withPgTransaction(await pool(), async (client) => {
+        const held = await client.query(
+          "SELECT seq, payload FROM session_entries " +
+            "WHERE session_id = $1 AND payload LIKE '%\"securityTainted\"%' ORDER BY seq FOR UPDATE",
+          [sessionId],
+        );
+        for (const row of held.rows) {
+          const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
+          if (payload.securityTainted === undefined) continue;
+          if (heldRequestId !== undefined && payload.heldRequestId !== heldRequestId) continue;
+          delete payload.securityTainted;
+          delete payload.heldRequestId;
+          await client.query("UPDATE session_entries SET payload = $3 WHERE session_id = $1 AND seq = $2", [
+            sessionId,
+            row.seq,
+            JSON.stringify(payload),
+          ]);
+        }
+        return (await client.query("SELECT 1 FROM sessions WHERE id = $1", [sessionId])).rows.length === 1;
+      });
     },
 
     async appendTape(lease, rec: NewTapeRecord): Promise<TapeRecord> {
