@@ -187,25 +187,31 @@ rl.on("line", (line) => {
   return path;
 }
 
-function twoReadsThenCodexBinary(dir: string, ending: string): string {
-  const path = join(dir, "two-reads-codex");
+function scriptedCodexBinary(dir: string, script: string): string {
+  const path = join(dir, "scripted-codex");
   writeFileSync(
     path,
     `#!/usr/bin/env node
 const readline = require("node:readline");
 const rl = readline.createInterface({ input: process.stdin });
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
-const read = (path) => send({ id: path, method: "item/tool/call", params: { threadId: "thread-two", turnId: "turn-two", callId: path, tool: "read", arguments: { path } } });
+const call = (id, tool, args) => send({ id, method: "item/tool/call", params: { threadId: "thread-two", turnId: "turn-two", callId: id, tool, arguments: args } });
+const read = (path) => call(path, "read", { path });
+const item = (threadId, value) => send({ method: "item/completed", params: { threadId, turnId: "turn-two", item: value } });
+const say = (threadId, text) => item(threadId, { type: "agentMessage", id: text, text, phase: "final_answer" });
+const complete = (status) => send({ method: "turn/completed", params: { threadId: "thread-two", turn: { id: "turn-two", status, items: [] } } });
 process.on("SIGTERM", () => setTimeout(() => process.exit(0), 200));
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") return send({ id: msg.id, result: {} });
   if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thread-two" } } });
+  if (msg.method === "turn/interrupt") {
+    send({ id: msg.id, result: {} });
+    return complete("interrupted");
+  }
   if (msg.method !== "turn/start") return;
   send({ id: msg.id, result: { turn: { id: "turn-two", status: "inProgress", items: [] } } });
-  read("first");
-  read("second");
-  ${ending}
+  ${script}
 });
 `,
   );
@@ -213,10 +219,12 @@ rl.on("line", (line) => {
   return path;
 }
 
-async function runTwoReads(t: TestContext, ending: string, read: (path: string) => Promise<void>) {
-  const dir = mkdtempSync(join(tmpdir(), "qm-codex-two-reads-"));
+const TWO_READS = 'read("first"); read("second");';
+
+function scriptedTurn(t: TestContext, script: string, read: (path: string) => Promise<void> = async () => {}) {
+  const dir = mkdtempSync(join(tmpdir(), "qm-codex-scripted-"));
   const harness = createCodexHarness({
-    binaryPath: twoReadsThenCodexBinary(dir, ending),
+    binaryPath: scriptedCodexBinary(dir, script),
     env: testHarnessEnv(dir),
     turnWallClockMs: 10_000,
   });
@@ -225,6 +233,7 @@ async function runTwoReads(t: TestContext, ending: string, read: (path: string) 
     rmSync(dir, { recursive: true, force: true });
   });
   const entries: SessionEntry[] = [];
+  const reads: string[] = [];
   const scope = { kind: "org", id: "test" } as unknown as ScopeId;
   const turn: HarnessTurnInput = {
     session: { id: "two-reads" } as Session,
@@ -235,6 +244,7 @@ async function runTwoReads(t: TestContext, ending: string, read: (path: string) 
     orgScopeId: scope,
     tools: {
       read: async (path: string) => {
+        reads.push(path);
         await read(path);
         return { content: path, sourceScopeId: null };
       },
@@ -251,7 +261,7 @@ async function runTwoReads(t: TestContext, ending: string, read: (path: string) 
     },
     recordModelCall: () => {},
   };
-  return { harness, turn, entries };
+  return { harness, turn, entries, reads };
 }
 
 function concurrentCodexBinary(dir: string): string {
@@ -1098,14 +1108,21 @@ test("Codex never receives tool output that its own model flags on the same app-
   assertFlaggedReadHeldBack(result.reply, entries);
 });
 
-test("Codex keeps a turn open until the tools it already asked for have finished", async (t) => {
-  const { harness, turn, entries } = await runTwoReads(
+test("Codex keeps a turn open until the tools it already asked for have finished, one at a time", async (t) => {
+  let running = 0;
+  let mostRunning = 0;
+  const { harness, turn, entries } = scriptedTurn(
     t,
-    'send({ method: "turn/completed", params: { threadId: "thread-two", turn: { id: "turn-two", status: "completed", items: [{ type: "agentMessage", text: "done", phase: "final_answer" }] } } });',
-    () => sleep(50),
+    `${TWO_READS} say("thread-two", "done"); complete("completed");`,
+    async () => {
+      mostRunning = Math.max(mostRunning, ++running);
+      await sleep(50);
+      running--;
+    },
   );
   const result = await harness.turns.runTurn(turn);
   assert.equal(result.reply, "done");
+  assert.equal(mostRunning, 1);
   assert.deepEqual(
     entries.flatMap((entry) =>
       entry.type === "tool_result" || entry.type === "assistant" ? [(entry.payload as { result?: string }).result] : [],
@@ -1114,19 +1131,65 @@ test("Codex keeps a turn open until the tools it already asked for have finished
   );
 });
 
-test("Codex starts no waiting tool after the app-server breaks the protocol", async (t) => {
-  const reads: string[] = [];
-  const { harness, turn } = await runTwoReads(t, 'process.stdout.write("not json\\n");', async (path) => {
-    reads.push(path);
+test("Codex keeps what a child says after its parent has finished out of the parent's reply", async (t) => {
+  const { harness, turn } = scriptedTurn(
+    t,
+    `item("thread-two", { type: "collabAgentToolCall", id: "collab-1", tool: "spawnAgent", status: "completed", senderThreadId: "thread-two", receiverThreadIds: ["child-1"], prompt: "help", agentsStates: { "child-1": { status: "running", message: null } } });
+    ${TWO_READS} say("thread-two", "parent"); complete("completed"); say("child-1", "later child");`,
+    () => sleep(50),
+  );
+  assert.equal((await harness.turns.runTurn(turn)).reply, "parent");
+});
+
+for (const [when, ending] of [
+  ["while tools are waiting", ""],
+  ["after saying the turn is complete", 'say("thread-two", "done"); complete("completed");'],
+] as const)
+  test(`Codex fails the turn and starts no waiting tool when the app-server breaks the protocol ${when}`, async (t) => {
+    const { harness, turn, reads } = scriptedTurn(
+      t,
+      `${TWO_READS} ${ending} process.stdout.write("not json\\n");`,
+      () => sleep(50),
+    );
+    await assert.rejects(harness.turns.runTurn(turn), /invalid JSON/);
+    await sleep(100);
+    assert.deepEqual(reads, ["first"]);
+  });
+
+test("Codex starts no waiting tool once its turn is cancelled", async (t) => {
+  const cancel = new AbortController();
+  const { harness, turn, reads } = scriptedTurn(t, TWO_READS, async () => {
+    cancel.abort();
     await sleep(50);
   });
-  await assert.rejects(harness.turns.runTurn(turn));
+  assert.equal((await harness.turns.runTurn({ ...turn, cancel: cancel.signal })).stopped, true);
   await sleep(100);
   assert.deepEqual(reads, ["first"]);
 });
 
+test("Codex starts no waiting tool after one that ends the turn", async (t) => {
+  const { harness, turn, reads } = scriptedTurn(
+    t,
+    'call("finish", "finish_silently", { reason: "nothing new" }); read("second");',
+  );
+  assert.equal((await harness.turns.runTurn({ ...turn, pollFire: true })).silent, true);
+  assert.deepEqual(reads, []);
+});
+
+test("Codex starts no waiting tool on a person's own app-server once its harness is closing", async (t) => {
+  const closing = Promise.withResolvers<void>();
+  const { harness, turn, reads } = scriptedTurn(t, TWO_READS, async () => {
+    closing.resolve(harness.turns.close?.());
+    await sleep(50);
+  });
+  const codexAuth = { accessToken: oauthAccessToken("person"), idToken: oauthIdToken("person"), accountId: "person" };
+  await assert.rejects(harness.turns.runTurn({ ...turn, codexAuth }));
+  await closing.promise;
+  assert.deepEqual(reads, ["first"]);
+});
+
 test("Codex starts nothing new once its harness is closed", async (t) => {
-  const { harness, turn } = await runTwoReads(t, "", async () => {});
+  const { harness, turn } = scriptedTurn(t, TWO_READS);
   await harness.turns.close?.();
   await assert.rejects(harness.turns.runTurn(turn), /harness is closed/);
 });

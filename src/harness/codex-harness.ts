@@ -139,6 +139,7 @@ type ActiveTurn = {
   turn: HarnessTurnInput;
   tools: Map<string, BridgedTool>;
   toolTail: Promise<unknown>;
+  toolAbort: AbortController;
   finished: boolean;
   resolve(turn: CodexTurn): void;
   reject(error: Error): void;
@@ -590,9 +591,12 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
             return;
           }
           state.finished = true;
-          void state.toolTail.then(() =>
-            state.resolve(completed.items?.length ? completed : { ...completed, items: state.completedItems }),
-          );
+          const items = completed.items?.length ? completed.items : [...state.completedItems];
+          void state.toolTail.then(() => {
+            const failure = server.error();
+            if (failure) state.reject(failure);
+            else state.resolve({ ...completed, items });
+          });
         }
       },
       onRequest: async (method, params) => {
@@ -610,7 +614,8 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
         const answer = state.toolTail.then(async () => {
           const failure = server.error();
           if (failure) throw failure;
-          if (active.get(threadId) !== state) throw new Error("inactive Codex thread");
+          if (active.get(threadId) !== state || state.toolAbort.signal.aborted || closeAbort.signal.aborted)
+            throw new Error("inactive Codex thread");
           state.responseItems.push({
             type: "function_call",
             call_id: callId,
@@ -621,7 +626,8 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
             const result = await tool.execute(callId, p.arguments ?? {});
             const output = toolText(result);
             state.responseItems.push({ type: "function_call_output", call_id: callId, output });
-            if (result.terminate || state.turn.cancel?.aborted)
+            if (result.terminate || state.turn.cancel?.aborted) {
+              state.toolAbort.abort();
               setImmediate(() => {
                 const requestingTurnId = String(p.turnId ?? "");
                 if (threadId !== state.threadId && requestingTurnId) {
@@ -629,6 +635,7 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
                 }
                 void state.interrupt?.();
               });
+            }
             return { contentItems: [{ type: "inputText", text: output }], success: true };
           } catch (error) {
             const output = error instanceof Error ? error.message : String(error);
@@ -1066,6 +1073,7 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
         turn,
         tools: new Map(tools.map((tool) => [tool.name, tool])),
         toolTail: Promise.resolve(),
+        toolAbort,
         finished: false,
         resolve: resolveCompleted,
         reject: rejectCompleted,

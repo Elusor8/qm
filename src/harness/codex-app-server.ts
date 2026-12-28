@@ -177,7 +177,7 @@ export class CodexAppServer {
   }
 
   error(): Error | null {
-    return this.closeError ?? this.failure;
+    return this.failure ?? this.closeError;
   }
 
   async initialize(): Promise<void> {
