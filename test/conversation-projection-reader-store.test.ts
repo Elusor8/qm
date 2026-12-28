@@ -236,3 +236,34 @@ test("replaying an older revision of a message does not release a newer gap", as
   assert.equal(await store.held(key, "subscription-1"), false);
   assert.equal((await store.skips(audience))[0]!.resolution, "authoritative recovery");
 });
+
+test("a newer gap holds again after an earlier release, and a replayed gap does not", async () => {
+  const store = createMemoryProjectionReaderStore();
+  const key = projectionReaderAudienceKey(audience);
+  const gap = (projectionRevision: number) => ({
+    projectionRevision,
+    msgId: "msg-1",
+    code: "E_RETAINED_EVENT_GAP",
+    subscriptionKey: "subscription-1",
+  });
+  const accept = async (jobs: ReturnType<typeof job>[], skips: ReturnType<typeof gap>[]) =>
+    assert.equal(
+      await store.acceptPage({
+        audience,
+        expectedVersion: (await store.get(audience)).version,
+        jobs,
+        skips,
+        afterCursor: "cursor",
+      }),
+      true,
+    );
+  await accept([], [gap(2)]);
+  await accept([job(2)], [gap(4)]);
+  assert.equal(await store.held(key, "subscription-1"), true);
+  assert.equal(await store.releaseGap(audience, "msg-1", "operator accepted incomplete history"), true);
+  await accept([job(1)], [gap(2)]);
+  await accept([], [gap(4)]);
+  assert.equal(await store.held(key, "subscription-1"), false);
+  await accept([], [gap(6)]);
+  assert.equal(await store.held(key, "subscription-1"), true);
+});

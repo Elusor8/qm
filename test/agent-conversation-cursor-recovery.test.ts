@@ -77,7 +77,8 @@ function event(turn: number, side: "us" | "them", revision: number) {
 }
 
 type Read = { afterCursor: string | undefined };
-type Answer = { events: ReturnType<typeof event>[]; cursor: string; hasMore?: boolean } | { refuse: string };
+type Answer =
+  { events: ReturnType<typeof event>[]; skipped?: unknown[]; cursor: string; hasMore?: boolean } | { refuse: string };
 
 const refusal = (code: string) => ({
   isError: true,
@@ -129,7 +130,7 @@ async function readerAgainst(t: TestContext, answer: (read: Read) => Answer | Pr
                   text: JSON.stringify({
                     mailbox,
                     events: reply.events,
-                    skipped: [],
+                    skipped: reply.skipped ?? [],
                     next_cursor: reply.hasMore ? reply.cursor : null,
                     high_water_cursor: reply.cursor,
                     has_more: reply.hasMore === true,
@@ -182,18 +183,19 @@ for (const code of ["E_BAD_CURSOR", "E_STALE_CURSOR"]) {
       return { events: afterCursor ? [] : [event(1, "us", 1), event(2, "them", 2)], cursor: "after-2" };
     });
     assert.deepEqual(await turns(), [1]);
+    await built.deliveries.ack((await built.deliveries.pending("principal"))[0]!.id, Date.now());
 
     identityChanged = true;
     reads.length = 0;
     await built.conversationProjection.sweep();
     assert.deepEqual(reads, [{ afterCursor: "before-1" }, { afterCursor: undefined }]);
-    assert.deepEqual(await turns(), [1, 2]);
+    assert.deepEqual(await turns(), [2]);
     assert.equal((await reader()).afterCursor, "after-2");
 
     reads.length = 0;
     await built.conversationProjection.sweep();
     assert.deepEqual(reads, [{ afterCursor: "after-2" }]);
-    assert.deepEqual(await turns(), [1, 2]);
+    assert.deepEqual(await turns(), [2]);
   });
 }
 
@@ -238,7 +240,8 @@ test("a mailbox that keeps refusing cannot keep a waiting turn from being tried 
     if (input.provenance?.conversation?.turn === 51 && failures++ === 0) throw new Error("delivery store is busy");
     return enqueue(input);
   });
-  while (failures === 0) await built.conversationProjection.sweep();
+  for (let sweeps = 0; sweeps < 10 && failures === 0; sweeps += 1) await built.conversationProjection.sweep();
+  assert.equal(failures, 1);
   assert.equal((await turns()).includes(51), false);
 
   refusing = true;
@@ -268,6 +271,50 @@ test("a read that a reset overtakes leaves the newer session's binding in place"
   await built.conversationProjection.sweep();
   assert.equal((await link())?.openerSessionId, "session-newer");
   assert.deepEqual(await turns(), [1]);
+});
+
+test("an accepted turn keeps the session that was open when it was read", async (t) => {
+  const elsewhere = Array.from({ length: 32 }, (_, index) => ({
+    ...event(1, "us", index + 1),
+    event_id: `elsewhere-${index}`,
+    msg_id: `elsewhere-${index}`,
+    conversation_id: `elsewhere-${index}`,
+    correlation: { ...event(1, "us", 1).correlation, external_conversation_ref: "slack:U1:elsewhere" },
+  }));
+  const { built, turns, reader } = await readerAgainst(t, ({ afterCursor }) => ({
+    events: afterCursor ? [] : [...elsewhere, event(1, "us", 33)],
+    cursor: "page-1",
+  }));
+  const link = () => built.conversationLinks.get({ owner: "U1", mailbox, conversationId });
+  assert.equal(await link(), null);
+
+  await built.conversationProjection.resetReader((await reader()).audience, "a newer session opened");
+  await openConversation(built, "session-newer");
+  await built.conversationProjection.sweep();
+  assert.equal((await link())?.openerSessionId, "session-open");
+  assert.deepEqual(await turns(), [1]);
+  assert.deepEqual(
+    (await built.conversationProjection.diagnostics()).pendingBindings.map((row) => row.sessionId),
+    ["session-newer"],
+  );
+});
+
+test("a gap read with its message's older turn holds only that conversation", async (t) => {
+  const other = {
+    ...event(1, "us", 2),
+    event_id: "event-other",
+    msg_id: "msg-other",
+    conversation_id: "conv-00000000-0000-4000-8000-000000000002",
+  };
+  const { built } = await readerAgainst(t, ({ afterCursor }) => ({
+    events: afterCursor ? [] : [event(1, "us", 1), other],
+    skipped: afterCursor ? [] : [{ projection_revision: 4, msg_id: "msg-1", code: "E_RETAINED_EVENT_GAP" }],
+    cursor: "page-1",
+  }));
+  assert.deepEqual(
+    (await built.deliveries.pending("principal")).map((row) => row.provenance?.conversation?.conversationId),
+    [other.conversation_id],
+  );
 });
 
 test("any other refusal keeps the reader's place", async (t) => {

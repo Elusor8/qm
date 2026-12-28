@@ -86,69 +86,72 @@ test("Postgres reader reset clears the stored cursor and bumps the version", { s
   assert.deepEqual([checkpoint.afterCursor, checkpoint.version, checkpoint.recoveryCode], [null, 2, "E_BAD_CURSOR"]);
 });
 
-test(
-  "Postgres replay of an older revision does not release a newer gap, even one held before upgrade",
-  { skip },
-  async () => {
-    const gapAudience = { ...audience, externalPrincipalRef: "gap-reader" };
-    const key = projectionReaderAudienceKey(gapAudience);
-    const replay = (revision: number) => ({
-      id: "gap:event",
-      audienceKey: key,
-      eventId: "gap-event",
-      projectionRevision: revision,
-      destinationRevision: 1,
-      payload: { revision },
-      createdAt: Date.now(),
-      availableAt: Date.now(),
-      attempts: 0,
-      state: "ready" as const,
-      subscriptionKey: "gap-subscription",
-      msgId: "gap-msg",
-    });
-    const store = createPostgresProjectionReaderStore(URL!);
-    const accept = async (
-      reader: typeof store,
-      jobs: ReturnType<typeof replay>[],
-      skips: Parameters<typeof store.acceptPage>[0]["skips"] = [],
-    ) =>
-      assert.equal(
-        await reader.acceptPage({
-          audience: gapAudience,
-          expectedVersion: (await reader.get(gapAudience)).version,
-          jobs,
-          skips,
-          afterCursor: "cursor",
-        }),
-        true,
-      );
-    await accept(
-      store,
-      [replay(1)],
-      [
-        {
-          projectionRevision: 4,
-          msgId: "gap-msg",
-          code: "E_RETAINED_EVENT_GAP",
-          subscriptionKey: "gap-subscription",
-        },
-      ],
+test("Postgres gap holds follow the newest revision, whichever version of the code wrote them", { skip }, async () => {
+  const gapAudience = { ...audience, externalPrincipalRef: "gap-reader" };
+  const key = projectionReaderAudienceKey(gapAudience);
+  const store = createPostgresProjectionReaderStore(URL!);
+  const pg = createPgPool(URL!, []);
+  const replay = (projectionRevision: number) => ({
+    id: "gap:event",
+    audienceKey: key,
+    eventId: "gap-event",
+    projectionRevision,
+    destinationRevision: 1,
+    payload: { projectionRevision },
+    createdAt: Date.now(),
+    availableAt: Date.now(),
+    attempts: 0,
+    state: "ready" as const,
+    subscriptionKey: "gap-subscription",
+    msgId: "gap-msg",
+  });
+  const gap = (projectionRevision: number) => ({
+    projectionRevision,
+    msgId: "gap-msg",
+    code: "E_RETAINED_EVENT_GAP",
+    subscriptionKey: "gap-subscription",
+  });
+  const accept = async (jobs: ReturnType<typeof replay>[], skips: ReturnType<typeof gap>[]) =>
+    assert.equal(
+      await store.acceptPage({
+        audience: gapAudience,
+        expectedVersion: (await store.get(gapAudience)).version,
+        jobs,
+        skips,
+        afterCursor: "cursor",
+      }),
+      true,
     );
-    await accept(store, [replay(1)]);
-    assert.equal(await store.held(key, "gap-subscription"), true);
+  const held = () => store.held(key, "gap-subscription");
+  const rewriteRevision = (projectionRevision: number | null) =>
+    pg.query("UPDATE agent_conversation_projection_holds SET projection_revision=$2 WHERE audience_key=$1", [
+      key,
+      projectionRevision,
+    ]);
 
-    await createPgPool(URL!, []).query(
-      "UPDATE agent_conversation_projection_holds SET projection_revision=NULL WHERE audience_key=$1",
-      [key],
-    );
-    const upgraded = createPostgresProjectionReaderStore(URL!);
-    await accept(upgraded, [replay(1)]);
-    assert.equal(await upgraded.held(key, "gap-subscription"), true);
-    assert.equal((await upgraded.skips(gapAudience))[0]!.releasedAt, undefined);
-    await accept(upgraded, [replay(5)]);
-    assert.equal(await upgraded.held(key, "gap-subscription"), false);
-  },
-);
+  await accept([replay(1)], [gap(2)]);
+  assert.equal(await held(), true);
+  await accept([replay(2)], [gap(4)]);
+  assert.equal(await held(), true);
+  await accept([replay(1)], []);
+  assert.equal(await held(), true);
+
+  for (const writtenByOldInstance of [null, 2]) {
+    await rewriteRevision(writtenByOldInstance);
+    await accept([replay(1)], []);
+    assert.equal(await held(), true);
+  }
+
+  await rewriteRevision(4);
+  assert.equal(await store.releaseGap(gapAudience, "gap-msg", "operator accepted incomplete history"), true);
+  await accept([replay(1)], [gap(2)]);
+  await accept([], [gap(4)]);
+  assert.equal(await held(), false);
+  await accept([], [gap(6)]);
+  assert.equal(await held(), true);
+  await accept([replay(7)], []);
+  assert.equal(await held(), false);
+});
 
 test("Postgres concurrent reader versions cannot regress accepted progress", { skip }, async () => {
   const concurrentAudience = { ...audience, externalPrincipalRef: "concurrent-reader" };

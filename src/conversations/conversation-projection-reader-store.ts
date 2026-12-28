@@ -180,12 +180,13 @@ export function createMemoryProjectionReaderStore(): ProjectionReaderStore {
         const holdKey = `${key}\u0000${marker.msgId}\u0000${marker.code}`;
         const prior = holds.get(holdKey);
         if (!prior) holds.set(holdKey, structuredClone(marker));
-        else if (prior.releasedAt === undefined)
+        else if (marker.projectionRevision > prior.projectionRevision)
           holds.set(holdKey, {
-            ...prior,
-            projectionRevision: Math.max(prior.projectionRevision, marker.projectionRevision),
-            ...(marker.subscriptionKey ? { subscriptionKey: marker.subscriptionKey } : {}),
+            ...marker,
+            ...(marker.subscriptionKey || !prior.subscriptionKey ? {} : { subscriptionKey: prior.subscriptionKey }),
           });
+        else if (prior.releasedAt === undefined && marker.subscriptionKey)
+          holds.set(holdKey, { ...prior, subscriptionKey: marker.subscriptionKey });
       }
       const nextMarkers = [
         ...(markers.get(key) ?? []).map((marker) =>
@@ -392,10 +393,6 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
     `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS released_at BIGINT`,
     `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS resolution TEXT`,
     `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS projection_revision BIGINT`,
-    `UPDATE agent_conversation_projection_holds h SET projection_revision=
-      (SELECT MAX(s.projection_revision) FROM agent_conversation_projection_skips s
-       WHERE s.audience_key=h.audience_key AND s.msg_id=h.msg_id AND s.code=h.code)
-     WHERE h.projection_revision IS NULL AND h.released_at IS NULL`,
   ]);
 
   const rowCheckpoint = (audience: ProjectionReaderAudience, row?: Record<string, unknown>) =>
@@ -471,9 +468,12 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
             [key, job.msgId, Date.now(), job.projectionRevision],
           );
           await client.query(
-            `UPDATE agent_conversation_projection_holds SET released_at=$3,resolution='authoritative recovery'
+            `UPDATE agent_conversation_projection_holds h SET released_at=$3,resolution='authoritative recovery'
              WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL
-               AND COALESCE(projection_revision,0) <= $4`,
+               AND COALESCE(projection_revision,0) <= $4
+               AND NOT EXISTS (SELECT 1 FROM agent_conversation_projection_skips s
+                 WHERE s.audience_key=h.audience_key AND s.msg_id=h.msg_id AND s.code=h.code
+                   AND s.projection_revision > $4)`,
             [key, job.msgId, Date.now(), job.projectionRevision],
           );
         }
@@ -501,6 +501,10 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
                VALUES($1,$2,$3,$4,$5,$6)
                ON CONFLICT(audience_key,msg_id,code) DO UPDATE SET
                  subscription_key=COALESCE(EXCLUDED.subscription_key,agent_conversation_projection_holds.subscription_key),
+                 released_at=CASE WHEN EXCLUDED.projection_revision > agent_conversation_projection_holds.projection_revision
+                   THEN NULL ELSE agent_conversation_projection_holds.released_at END,
+                 resolution=CASE WHEN EXCLUDED.projection_revision > agent_conversation_projection_holds.projection_revision
+                   THEN NULL ELSE agent_conversation_projection_holds.resolution END,
                  projection_revision=GREATEST(EXCLUDED.projection_revision,agent_conversation_projection_holds.projection_revision)`,
               [key, skip.msgId, skip.code, skip.subscriptionKey ?? null, Date.now(), skip.projectionRevision],
             );
