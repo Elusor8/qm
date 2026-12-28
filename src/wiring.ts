@@ -94,7 +94,12 @@ import {
 import { createIdempotencyStore, type IdempotencyRecord } from "./idempotency/idempotency-store.ts";
 import { createScheduler, type Scheduler } from "./cron/scheduler.ts";
 import { createPgBossCronQueue } from "./cron/job-queue.ts";
-import { createWebhookStore, disableLegacyWebhookRows, mapWebhookSecrets } from "./webhooks/webhook-store.ts";
+import {
+  createWebhookStore,
+  disableLegacyWebhookRows,
+  mapWebhookSecrets,
+  type WebhookStore,
+} from "./webhooks/webhook-store.ts";
 import { createWebhookReceiver, type WebhookReceiver } from "./webhooks/webhook-receiver.ts";
 import { createDeployStore, type Deployment } from "./deploy/deploy-store.ts";
 import { createDockerDeployProvider } from "./deploy/docker-deploy-provider.ts";
@@ -347,6 +352,7 @@ export interface BuiltApp {
   deploymentLayerStore: DeploymentLayerStore;
   deploymentLayerReady: Promise<unknown>;
   deploymentLayerRefresh: Sweeper;
+  storedSecretSealer: Sweeper;
   sessions: SessionStore;
   runs: RunStore;
   signals: RunSignalStore;
@@ -374,6 +380,7 @@ export interface BuiltApp {
   skillFetcher: SkillPackFetcher;
   auditLog: AuditLog;
   scheduler: Scheduler;
+  webhooks: WebhookStore;
   webhookReceiver: WebhookReceiver;
   admin: AdminService;
   rateLimiter: RateLimiter;
@@ -451,11 +458,16 @@ export function buildApp(
   const artifactMap = <T>(table: string): DurableMap<T> =>
     pgArtifactMap ? pgArtifactMap.map<T>(table) : createMemoryMap<T>();
   const storedSecretKey = deriveConnectorKey(config.connectorSecretKey ?? randomBytes(32), "stored-secrets");
+  const sealExistingSecrets: Array<() => Promise<number>> = [];
   const sealedArtifactMap = <T>(table: string, mapSecrets: MapSecrets<T>): DurableMap<T> => {
     const map = createSealedMap(artifactMap<T>(table), mapSecrets, storedSecretKey);
-    void map.sealExisting().catch(swallowAs(`wiring: seal stored secrets in ${table}`, undefined));
+    sealExistingSecrets.push(map.sealExisting);
     return map;
   };
+  const storedSecretSealer = createSweeper(() => Promise.all(sealExistingSecrets.map((seal) => seal())), 10 * 60_000, {
+    label: "seal stored secrets",
+    immediate: true,
+  });
   setProviderBaseUrls(config.providerBaseUrls);
   const modelCredentials = createModelCredentialStore({
     backing: artifactMap("model_credentials"),
@@ -1610,6 +1622,7 @@ export function buildApp(
       processReaper?.start();
       monitorPoller?.start(config.monitorPollMs);
       if (config.skillSyncPollMs > 0) skillSyncEngine.start(config.skillSyncPollMs);
+      storedSecretSealer.start();
       blobSweeper.start();
       idleSweeper?.start();
       deepIdleSweeper?.start();
@@ -1629,6 +1642,7 @@ export function buildApp(
       idleSweeper?.stop();
       deepIdleSweeper?.stop();
       reachDeniedNotifier?.stop();
+      storedSecretSealer.stop();
       blobSweeper.stop();
       wakeSweep.stop();
       orphanedSignalSweeper.stop();
@@ -1654,6 +1668,7 @@ export function buildApp(
     brokeredTools,
     deploymentLayerReady,
     deploymentLayerRefresh,
+    storedSecretSealer,
     sessions,
     runs,
     signals: runSignals,
@@ -1681,6 +1696,7 @@ export function buildApp(
     skillFetcher,
     auditLog,
     scheduler,
+    webhooks,
     webhookReceiver,
     admin,
     rateLimiter,

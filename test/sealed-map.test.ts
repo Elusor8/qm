@@ -103,3 +103,26 @@ test("a secret sealed under another key reads as missing without hiding the othe
   await sealed.merge("crm", { enabled: false });
   assert.equal((await backing.get("crm"))?.bearerToken, JSON.parse(before).bearerToken, "the sealed value is kept");
 });
+
+test("a webhook whose secret no longer opens works again once it is registered again", async () => {
+  const backing = createMemoryMap<Webhook>();
+  const before = await createWebhookStore(createSealedMap(backing, mapWebhookSecrets, otherKey)).create(hook);
+  const store = createWebhookStore(createSealedMap(backing, mapWebhookSecrets, key));
+  assert.equal((await store.get(before.id))?.verification.secret, undefined);
+
+  const again = await store.create(hook);
+  assert.equal(again.id, before.id);
+  assert.equal(again.verification.secret, HOOK_SECRET);
+  assert.equal((await store.get(before.id))?.verification.secret, HOOK_SECRET);
+  assert.ok(!JSON.stringify(await backing.all()).includes(HOOK_SECRET));
+});
+
+test("an old plain text secret that happens to start with a similar word is still sealed", async () => {
+  const backing = createMemoryMap<McpServer>();
+  const lookalike = server({ auth: "bearer", bearerToken: "sealed:synthetic-bearer-token" });
+  await backing.put("crm", lookalike);
+  const sealed = createSealedMap(backing, mapMcpServerSecrets, key);
+  assert.equal(await sealed.sealExisting(), 1);
+  assert.ok(!JSON.stringify(await backing.all()).includes("synthetic-bearer-token"));
+  assert.deepEqual(await sealed.get("crm"), lookalike);
+});

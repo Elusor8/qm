@@ -70,6 +70,10 @@ export function createWebhookStore(backing: DurableMap<Webhook> = createMemoryMa
         ...(filters ? { filters } : {}),
         ...(allowMutatingTools ? { allowMutatingTools: true } : {}),
       }));
+      if (!webhook.verification.secret) {
+        await backing.merge(webhook.id, { verification: input.verification });
+        webhook.verification = input.verification;
+      }
       if (webhook.enabled) return webhook;
       await setTriggerEnabled(backing, webhook.id, true);
       return { ...webhook, enabled: true };

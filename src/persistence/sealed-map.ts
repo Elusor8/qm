@@ -2,7 +2,7 @@ import { decryptSecret, encryptSecret, type SecretKey } from "../connectors/conn
 import { swallow } from "../util/errors.ts";
 import type { DurableMap } from "./durable-map.ts";
 
-const SEALED_PREFIX = "sealed:";
+const SEALED_PREFIX = "qm-sealed:v1:";
 
 export type MapSecrets<T> = (value: T, change: (secret: string) => string | undefined) => T;
 

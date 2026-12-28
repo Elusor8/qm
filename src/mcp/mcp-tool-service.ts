@@ -61,9 +61,10 @@ export interface McpToolService {
 }
 
 function authOf(server: McpServer): McpAuth {
-  if (server.auth === "bearer") return { mode: "bearer", token: server.bearerToken ?? "" };
-  if (server.auth === "client-credentials")
-    return { mode: "client-credentials", clientId: server.clientId ?? "", clientSecret: server.clientSecret ?? "" };
+  if (server.auth === "bearer" && server.bearerToken) return { mode: "bearer", token: server.bearerToken };
+  if (server.auth === "client-credentials" && server.clientSecret)
+    return { mode: "client-credentials", clientId: server.clientId ?? "", clientSecret: server.clientSecret };
+  if (server.auth !== "none") throw new Error(`the credential for MCP server ${server.id} is missing; enter it again`);
   return { mode: "none" };
 }
 
