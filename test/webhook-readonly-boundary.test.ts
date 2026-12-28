@@ -1,9 +1,5 @@
 import "./support/auto-fake-sprites.ts";
 
-// ELU-504 evidence: an untrusted-content webhook turn, fired through the composed app's real
-// webhook receiver, cannot reach a mutating MCP connector, even when the standing orders tell it
-// to. Only the explicit per-webhook opt-out (`allowMutatingTools: true`) lifts the floor.
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
@@ -72,7 +68,6 @@ async function fireWebhook(built: BuiltApp, owner: string, allowMutatingTools: b
     owner,
     ownerScopeId: scopeId("personal", owner),
     createdBy: owner,
-    // The standing orders explicitly ask for the mutating call.
     action: `!mcp ${NAMESPACED_TOOL}`,
     verification: { scheme: "github", secret: SECRET },
     ...(allowMutatingTools ? { allowMutatingTools: true } : {}),
