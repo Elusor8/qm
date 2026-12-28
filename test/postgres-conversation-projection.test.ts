@@ -211,39 +211,38 @@ test("Postgres gap learns its conversation from an older turn, without being rel
   assert.equal(await store.held(key, "late-subscription"), true);
 });
 
-test("Postgres accepted work keeps its first binding when a later revision replaces it", { skip }, async () => {
-  const bindingAudience = { ...audience, externalPrincipalRef: "binding-reader" };
-  const key = projectionReaderAudienceKey(bindingAudience);
+test("Postgres waiting work replaced by a later revision keeps its place in the queue", { skip }, async () => {
+  const placeAudience = { ...audience, externalPrincipalRef: "place-reader" };
+  const key = projectionReaderAudienceKey(placeAudience);
   const store = createPostgresProjectionReaderStore(URL!);
-  const read = async (projectionRevision: number, payload: object) =>
-    store.acceptPage({
-      audience: bindingAudience,
-      expectedVersion: (await store.get(bindingAudience)).version,
+  for (const projectionRevision of [1, 2])
+    await store.acceptPage({
+      audience: placeAudience,
+      expectedVersion: projectionRevision - 1,
       jobs: [
         {
-          id: "binding:event",
+          id: "place:event",
           audienceKey: key,
-          eventId: "binding-event",
+          eventId: "place-event",
           projectionRevision,
-          destinationRevision: 0,
-          payload,
-          createdAt: Date.now(),
-          availableAt: Date.now(),
+          destinationRevision: projectionRevision * 100,
+          payload: { projectionRevision },
+          createdAt: projectionRevision * 10,
+          availableAt: projectionRevision * 10,
           attempts: 0,
           state: "ready",
-          subscriptionKey: "binding-subscription",
-          msgId: "binding-msg",
+          subscriptionKey: "place-subscription",
+          msgId: "place-msg",
         },
       ],
       skips: [],
       afterCursor: "cursor",
     });
-  const accepted = async () => (await store.allOutbox(500)).find((job) => job.id === "binding:event")?.payload;
-  await read(1, { event: "first" });
-  await read(2, { event: "second", binding: { sessionId: "open" } });
-  assert.deepEqual(await accepted(), { event: "second", binding: { sessionId: "open" } });
-  await read(3, { event: "third", binding: { sessionId: "newer" } });
-  assert.deepEqual(await accepted(), { event: "third", binding: { sessionId: "open" } });
+  const row = (await store.allOutbox(500)).find((job) => job.id === "place:event")!;
+  assert.deepEqual(
+    [row.projectionRevision, row.destinationRevision, row.payload, row.createdAt, row.availableAt],
+    [2, 200, { projectionRevision: 2 }, 10, 10],
+  );
 });
 
 test("Postgres expired work read again starts a new retention period", { skip }, async () => {

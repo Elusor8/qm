@@ -58,7 +58,6 @@ export interface ProjectionPendingBinding extends ProjectionContext {
 interface ProjectionJobPayload {
   event: ConversationProjectionEvent;
   serverId: string;
-  binding?: ProjectionPendingBinding;
 }
 
 interface ProjectionEventsPage {
@@ -314,11 +313,15 @@ export function createAgentConversationProjectionService(
     );
   }
 
-  async function linkFor(server: McpServer, event: ConversationProjectionEvent, accepted?: ProjectionPendingBinding) {
+  async function linkFor(
+    server: McpServer,
+    event: ConversationProjectionEvent,
+    candidates?: ProjectionPendingBinding[],
+  ) {
     const identity = identityFor(server, event);
     const existing = await deps.links.get(identity);
     if (existing) return existing;
-    const context = accepted ?? bindingFor(server, event, await contexts(server));
+    const context = bindingFor(server, event, candidates ?? (await contexts(server)));
     if (!context) return null;
     const link = await deps.links.record({
       ...identity,
@@ -344,8 +347,10 @@ export function createAgentConversationProjectionService(
     const context = candidates[0];
     if (!audience || !context || !server.zipviz) return;
     const audienceKey = projectionReaderAudienceKey(audience);
+    let expectedVersion: number | undefined;
     for (let pages = 0; pages < MAX_PAGES_PER_SWEEP && !stopping; pages += 1) {
       const checkpoint = await readers.get(audience);
+      if (checkpoint.version !== (expectedVersion ?? checkpoint.version)) return;
       let result: ProjectionEventsPage;
       try {
         result = page(
@@ -373,6 +378,7 @@ export function createAgentConversationProjectionService(
         return;
       }
       const jobs: ProjectionOutboxJob[] = [];
+      const unlinked: ConversationProjectionEvent[] = [];
       const quarantined: ProjectionSkipMarker[] = [];
       for (const candidate of result.events) {
         try {
@@ -380,7 +386,7 @@ export function createAgentConversationProjectionService(
           const identity = identityFor(server, event);
           const link = await deps.links.get(identity);
           const binding = link ? undefined : bindingFor(server, event, candidates);
-          const payload: ProjectionJobPayload = { event, serverId: server.id, ...(binding ? { binding } : {}) };
+          const payload: ProjectionJobPayload = { event, serverId: server.id };
           const now = Date.now();
           jobs.push({
             id: JSON.stringify([audienceKey, event.event_id]),
@@ -396,6 +402,7 @@ export function createAgentConversationProjectionService(
             subscriptionKey: agentConversationLinkId(identity),
             msgId: event.msg_id,
           });
+          if (binding) unlinked.push(event);
         } catch (error) {
           const row = object(candidate);
           quarantined.push({
@@ -424,7 +431,10 @@ export function createAgentConversationProjectionService(
         skips,
         afterCursor,
       });
-      if (!accepted || !result.has_more) return;
+      if (!accepted) return;
+      for (const event of unlinked) await linkFor(server, event, candidates);
+      if (!result.has_more) return;
+      expectedVersion = checkpoint.version + 1;
     }
   }
 
@@ -435,7 +445,7 @@ export function createAgentConversationProjectionService(
         const event = payload.event;
         const server = await deps.mcpServers.get(payload.serverId);
         if (!server?.zipviz) throw new Error("projection server binding no longer exists");
-        const link = await linkFor(server, event, payload.binding);
+        const link = await linkFor(server, event);
         if (!link) {
           await readers.defer(job.id, job.projectionRevision, Date.now(), "awaiting binding");
           continue;

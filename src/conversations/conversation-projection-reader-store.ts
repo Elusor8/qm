@@ -152,13 +152,7 @@ function releasedBy(jobs: ProjectionOutboxJob[], marker: ProjectionSkipMarker): 
 
 function replacing(accepted: ProjectionOutboxJob | undefined, job: ProjectionOutboxJob): ProjectionOutboxJob {
   if (!accepted || accepted.state === "expired") return job;
-  const { binding } = accepted.payload as { binding?: unknown };
-  return {
-    ...job,
-    createdAt: accepted.createdAt,
-    availableAt: accepted.availableAt,
-    ...(binding === undefined ? {} : { payload: { ...(job.payload as object), binding } }),
-  };
+  return { ...job, createdAt: accepted.createdAt, availableAt: accepted.availableAt };
 }
 
 function initial(audience: ProjectionReaderAudience): ProjectionReaderCheckpoint {
@@ -464,9 +458,8 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,$9,$10,$11)
              ON CONFLICT(id) DO UPDATE SET
                projection_revision=EXCLUDED.projection_revision,
-               payload=EXCLUDED.payload || CASE WHEN agent_conversation_projection_outbox.payload ? 'binding'
-                 THEN jsonb_build_object('binding',agent_conversation_projection_outbox.payload->'binding')
-                 ELSE '{}'::jsonb END,
+               destination_revision=EXCLUDED.destination_revision,
+               payload=EXCLUDED.payload,
                created_at=CASE WHEN agent_conversation_projection_outbox.state='expired'
                  THEN EXCLUDED.created_at ELSE agent_conversation_projection_outbox.created_at END,
                available_at=CASE WHEN agent_conversation_projection_outbox.state='expired'
