@@ -439,10 +439,12 @@ export function createPiTools(ref: ToolContextRef, opts?: PiToolsOptions): ToolD
     source: string,
     sourceScopeId?: ScopeId | null,
   ): Promise<T> => {
-    const content = ret.content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text ?? "")
-      .join("\n");
+    const content = capResultText(
+      ret.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text ?? "")
+        .join("\n"),
+    );
     if (!content.trim() || !ref.screenExternalContent) return recordResult(callId, summary, ret, false, sourceScopeId);
     const verdict = await ref.screenExternalContent({ content, tool, source });
     const screenedWhole =

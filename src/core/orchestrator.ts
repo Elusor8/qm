@@ -2083,7 +2083,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                 securityPolicy.inboundScreening === "external" &&
                   (deps.securityScreener || deps.harness.models.screenSecurity)
                   ? async ({ content }) => {
-                      const payloads = toolResultScreenPayloads("inbound_file", content);
+                      const payloads = securityScreenPayloads({
+                        surface: "attachment",
+                        text: "",
+                        triggered: true,
+                        securityScreenData: content,
+                      });
                       if (!payloads) return oversizeVerdict();
                       return screenPayloadParts(payloads, (part) =>
                         classifySecurityData(part, actor.id, scopeId, undefined, {

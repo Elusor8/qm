@@ -2782,7 +2782,7 @@ test("Auto screens a long text file in full and withholds one that is flagged or
     );
     assert.equal(result.status, "ok");
     const entries = JSON.stringify(await built.sessions.getEntries(result.sessionId!));
-    return { entries, fileParts: screened.filter((payload) => payload.includes("tool_result:inbound_file")) };
+    return { entries, fileParts: screened.filter((payload) => JSON.parse(payload)[0].source === "attachment") };
   };
   const withheld = /withheld by the external-data security screen/;
 
