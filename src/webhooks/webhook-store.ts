@@ -42,9 +42,6 @@ export function createWebhookStore(backing: DurableMap<Webhook> = createMemoryMa
       if (!getVerifier(input.verification.scheme) || !input.verification.secret) {
         throw new Error("webhook verification requires a supported signed scheme and secret");
       }
-      if (!isStrongSigningSecret(input.verification.secret)) {
-        throw new Error(`webhook signing secret must be at least ${MIN_SIGNING_SECRET_LENGTH} characters`);
-      }
       if (
         input.filters?.some(
           (filter) => !filter.path.trim() || filter.in.length === 0 || filter.in.some((value) => !value.trim()),
@@ -63,6 +60,9 @@ export function createWebhookStore(backing: DurableMap<Webhook> = createMemoryMa
         contentPart(input.destination),
         contentPart(allowMutatingTools),
       ]);
+      if (!isStrongSigningSecret(input.verification.secret) && !(await backing.get(contentId))) {
+        throw new Error(`webhook signing secret must be at least ${MIN_SIGNING_SECRET_LENGTH} characters`);
+      }
       const webhook = await createDeduped(backing, contentId, (id) => ({
         ...buildTriggerBase(input, id, Date.now()),
         action: input.action,

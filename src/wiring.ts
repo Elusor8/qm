@@ -466,7 +466,6 @@ export function buildApp(
   };
   const storedSecretSealer = createSweeper(() => Promise.all(sealExistingSecrets.map((seal) => seal())), 10 * 60_000, {
     label: "seal stored secrets",
-    immediate: true,
   });
   setProviderBaseUrls(config.providerBaseUrls);
   const modelCredentials = createModelCredentialStore({

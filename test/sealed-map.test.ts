@@ -6,6 +6,8 @@ import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { createSealedMap } from "../src/persistence/sealed-map.ts";
 import { scopeId, type Webhook } from "../src/types.ts";
 import { createWebhookStore, mapWebhookSecrets } from "../src/webhooks/webhook-store.ts";
+import { buildApp } from "../src/wiring.ts";
+import { testConfig } from "./support/test-config.ts";
 
 const key = deriveConnectorKey("synthetic key material", "stored-secrets");
 const otherKey = deriveConnectorKey("different key material", "stored-secrets");
@@ -85,6 +87,18 @@ test("rows stored before this change keep working and are sealed once", async ()
   assert.equal(JSON.stringify(await backing.all()), stored);
 });
 
+test("the app starts and stops sealing stored rows with the rest of its background work", async (t) => {
+  for (const backgroundWorkEnabled of [true, false]) {
+    const built = buildApp(testConfig({ backgroundWorkEnabled }));
+    const start = t.mock.method(built.storedSecretSealer, "start");
+    const stop = t.mock.method(built.storedSecretSealer, "stop");
+    built.runtime.start();
+    await built.runtime.stop();
+    assert.equal(start.mock.callCount(), backgroundWorkEnabled ? 1 : 0);
+    assert.equal(stop.mock.callCount(), 1);
+  }
+});
+
 test("a secret sealed under another key reads as missing without hiding the other rows", async () => {
   const backing = createMemoryMap<McpServer>();
   await createSealedMap(backing, mapMcpServerSecrets, otherKey).put("crm", bearerServer);
@@ -115,6 +129,23 @@ test("a webhook whose secret no longer opens works again once it is registered a
   assert.equal(again.verification.secret, HOOK_SECRET);
   assert.equal((await store.get(before.id))?.verification.secret, HOOK_SECRET);
   assert.ok(!JSON.stringify(await backing.all()).includes(HOOK_SECRET));
+});
+
+test("a webhook stored with a short secret can still be registered again, before and after a key change", async () => {
+  const short = { ...hook, verification: { scheme: "github" as const, secret: "synthetic-short" } };
+  const backing = createMemoryMap<Webhook>();
+  const beforeTheMinimum = createWebhookStore({ ...backing, get: async () => ({}) as Webhook });
+  const { id } = await beforeTheMinimum.create(short);
+  await createSealedMap(backing, mapWebhookSecrets, otherKey).sealExisting();
+
+  for (const current of [otherKey, key]) {
+    const store = createWebhookStore(createSealedMap(backing, mapWebhookSecrets, current));
+    await store.setEnabled(id, false);
+    const again = await store.create(short);
+    assert.deepEqual([again.id, again.enabled], [id, true]);
+    assert.equal((await store.get(id))?.verification.secret, "synthetic-short");
+  }
+  assert.ok(!JSON.stringify(await backing.all()).includes("synthetic-short"));
 });
 
 test("an old plain text secret that happens to start with a similar word is still sealed", async () => {
