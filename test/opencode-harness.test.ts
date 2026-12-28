@@ -7,6 +7,7 @@ import { assistantFailure, createOpenCodeHarness, latestAssistantParts } from ".
 import type { OpencodeClient } from "@opencode-ai/sdk";
 import type { HarnessLlmRequestRecord, HarnessTurnInput } from "../src/harness/harness.ts";
 import type { ScopeId, Session, SessionEntry } from "../src/types.ts";
+import { assertFlaggedReadHeldBack, flaggedRead } from "./support/flagged-read.ts";
 
 function fakeSidecar(dir: string, name: string, handlers: string): string {
   const script = join(dir, `${name}.js`);
@@ -46,6 +47,27 @@ const promptHandlers = (assistant: string) => `
     return json(res, ${assistant});
   }
   if (req.method === "GET" && message) return json(res, [${assistant}]);
+`;
+
+const readingHandlers = `
+  const read = async (path) => {
+    const reply = await fetch(process.env.OPENCODE_BRIDGE_URL + "/session/ses_main/tool", {
+      method: "POST",
+      headers: { authorization: "Bearer " + process.env.OPENCODE_BRIDGE_SECRET, "content-type": "application/json" },
+      body: JSON.stringify({ tool: "workspace_read", callID: path, args: { path } }),
+    });
+    return (await reply.json()).output;
+  };
+  if (req.method === "POST" && message) {
+    await readBody(req);
+    await capture(message[1], { system: "s", messages: [{ role: "user" }] });
+    globalThis.answer = (await read("flagged.txt")) + " / " + (await read("notes.txt"));
+  }
+  if (message) {
+    const assistant = OK_ASSISTANT;
+    assistant.parts[0].text = globalThis.answer;
+    return json(res, req.method === "GET" ? [assistant] : assistant);
+  }
 `;
 
 const erroredAssistant = (error: string) => `{
@@ -336,4 +358,17 @@ test("custom providers materialize into the opencode config (enabled + provider 
     await harness.turns.close?.();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("OpenCode never receives tool output the security screen flags", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-opencode-test-"));
+  const handlers = readingHandlers.replace("OK_ASSISTANT", okAssistant);
+  const harness = createOpenCodeHarness({ binaryPath: fakeSidecar(dir, "screened-read", handlers) });
+  t.after(async () => {
+    await harness.turns.close?.();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const entries: SessionEntry[] = [];
+  const result = await harness.turns.runTurn({ ...turnInput(entries, []), ...flaggedRead() });
+  assertFlaggedReadHeldBack(result.reply, entries);
 });

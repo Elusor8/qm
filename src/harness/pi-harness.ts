@@ -61,7 +61,13 @@ import {
   type HarnessTurnResult,
   type GapWork,
 } from "./harness.ts";
-import { coreToolOptions, createPiTools, pauseStampAfterToolCall, type ToolContextRef } from "./pi-tools.ts";
+import {
+  coreToolOptions,
+  createPiTools,
+  pauseStampAfterToolCall,
+  turnToolContext,
+  type ToolContextRef,
+} from "./pi-tools.ts";
 import type { McpToolDescriptor } from "../mcp/mcp-tool-service.ts";
 import { startSignalPoll, type RunSignalStore } from "../runs/run-signal-store.ts";
 import {
@@ -1508,17 +1514,7 @@ export function createPiHarness(opts?: PiHarnessOptions): Harness {
         );
         try {
           const turnWallClockMs = turn.turnWallClockMs ?? defaultTurnWallClockMs;
-          entry.ref.current = turn.tools;
-          entry.ref.pendingApprovals = [];
-          entry.ref.pausedOnApproval = undefined;
-          entry.ref.silentRequested = false;
-          entry.ref.pollFire = !!turn.pollFire;
-          entry.ref.screenToolResult = turn.screenToolResult;
-          entry.ref.emit = turn.emit;
-          entry.ref.scopeLabel = turn.scopeLabel;
-          entry.ref.orgScopeId = turn.orgScopeId;
-          entry.ref.screenExternalContent = turn.screenExternalContent;
-          entry.ref.toolApprovalGate = turn.toolApprovalGate;
+          Object.assign(entry.ref, turnToolContext(turn));
 
           const desiredModelId = turn.model ?? resolveModelId(turn.scopeLabel);
           const wantFast = wantsFastMode(turn.fastMode, desiredModelId);

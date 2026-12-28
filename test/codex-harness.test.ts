@@ -23,7 +23,6 @@ import {
   codexReplayCallId,
   codexTaskTitle,
   codexTokenUsageUpdate,
-  codexToolContext,
   codexTurnInputText,
   createCodexHarness,
   prepareCodexHome,
@@ -36,6 +35,7 @@ import { CodexAppServer, redactCodexDiagnostics } from "../src/harness/codex-app
 import { DEFAULT_CODEX_MODEL_ID } from "../src/model/pi-models.ts";
 import { readCodexOAuthAuthFile } from "../src/harness/codex-auth.ts";
 import { acquireCodexOAuthAuthLock } from "../src/harness/codex-auth.ts";
+import { assertFlaggedReadHeldBack, flaggedRead } from "./support/flagged-read.ts";
 
 const replaySmokeItems = [
   { type: "message", role: "user", content: [{ type: "input_text", text: "earlier question" }] },
@@ -139,6 +139,38 @@ rl.on("line", (line) => {
     clearTimeout(lateTool);
     send({ id: msg.id, result: {} });
     return send({ method: "turn/completed", params: { threadId: "thread-stop", turn: { id: "turn-stop", status: "interrupted", items: [] } } });
+  }
+});
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+function readingCodexBinary(dir: string): string {
+  const path = join(dir, "reading-codex");
+  writeFileSync(
+    path,
+    `#!/usr/bin/env node
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+const paths = ["flagged.txt", "notes.txt"];
+const outputs = [];
+const readNext = () => send({ id: "read-" + outputs.length, method: "item/tool/call", params: { threadId: "thread-read", turnId: "turn-read", callId: "read-" + outputs.length, tool: "read", arguments: { path: paths[outputs.length] } } });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: {} });
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thread-read" } } });
+  if (msg.method === "turn/start") {
+    send({ id: msg.id, result: { turn: { id: "turn-read", status: "inProgress", items: [] } } });
+    return readNext();
+  }
+  if (msg.id === "read-" + outputs.length && msg.result) {
+    outputs.push(msg.result.contentItems[0].text);
+    if (outputs.length < paths.length) return readNext();
+    return send({ method: "turn/completed", params: { threadId: "thread-read", turn: { id: "turn-read", status: "completed", items: [{ type: "agentMessage", text: outputs.join(" / "), phase: "final_answer" }] } } });
   }
 });
 `,
@@ -442,14 +474,6 @@ rl.on("line", (line) => {
   chmodSync(path, 0o755);
   return path;
 }
-
-test("Codex forwards external-content screening into its native tool bridge", () => {
-  const screenExternalContent: NonNullable<HarnessTurnInput["screenExternalContent"]> = async () => ({
-    decision: "auto",
-  });
-  const ref = codexToolContext({ screenExternalContent } as HarnessTurnInput);
-  assert.equal(ref.screenExternalContent, screenExternalContent);
-});
 
 test("Codex harness drives app-server JSON-RPC with a read-only jail", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "qm-codex-test-"));
@@ -956,6 +980,42 @@ test("Codex interrupts the provider after a terminal QM tool", async (t) => {
     entries.some((entry) => entry.type === "assistant"),
     false,
   );
+});
+
+test("Codex never receives tool output the security screen flags", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-codex-screen-test-"));
+  const harness = createCodexHarness({
+    binaryPath: readingCodexBinary(dir),
+    env: testHarnessEnv(dir),
+    turnWallClockMs: 10_000,
+  });
+  t.after(async () => {
+    await harness.turns.close?.();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const entries: SessionEntry[] = [];
+  const scope = { kind: "org", id: "test" } as unknown as ScopeId;
+  const result = await harness.turns.runTurn({
+    session: { id: "screened-read" } as Session,
+    input: "read both files",
+    systemPrompt: "be concise",
+    history: [],
+    scopeLabel: scope,
+    orgScopeId: scope,
+    emit: async (entry) => {
+      const saved = {
+        ...entry,
+        sessionId: "screened-read",
+        seq: entries.length + 1,
+        createdAt: Date.now(),
+      } as SessionEntry;
+      entries.push(saved);
+      return saved;
+    },
+    recordModelCall: () => {},
+    ...flaggedRead(),
+  });
+  assertFlaggedReadHeldBack(result.reply, entries);
 });
 
 test("Codex spawn failure does not hang run or cleanup", async () => {

@@ -22,7 +22,13 @@ import {
   type CodexAuthStore,
 } from "./codex-auth-store.ts";
 import { defineHarness, type Harness, type HarnessTurnInput, type HarnessTurnResult } from "./harness.ts";
-import { coreToolOptions, createPiTools, type PiToolsOptions, type ToolContextRef } from "./pi-tools.ts";
+import {
+  coreToolOptions,
+  createPiTools,
+  turnToolContext,
+  type PiToolsOptions,
+  type ToolContextRef,
+} from "./pi-tools.ts";
 import type { McpToolDescriptor } from "../mcp/mcp-tool-service.ts";
 import { reconstructMessagesFromHistory, seedPriorTurns, type PiReplayMessage } from "./replay.ts";
 
@@ -61,21 +67,6 @@ export function codexHarnessConfigOptions(config: Config): CodexHarnessOptions {
     env: config.codexProcessEnv,
     ...coreToolOptions(config),
     turnWallClockMs: config.turnWallClockMs,
-  };
-}
-
-export function codexToolContext(turn: HarnessTurnInput): ToolContextRef {
-  return {
-    current: turn.tools,
-    pendingApprovals: [],
-    pausedOnApproval: false,
-    silentRequested: false,
-    pollFire: Boolean(turn.pollFire),
-    emit: turn.emit,
-    scopeLabel: turn.scopeLabel,
-    orgScopeId: turn.orgScopeId,
-    screenExternalContent: turn.screenExternalContent,
-    toolApprovalGate: turn.toolApprovalGate,
   };
 }
 
@@ -939,7 +930,7 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
     let model: string | undefined;
     let threadStartRequest!: Record<string, unknown>;
     try {
-      ref = codexToolContext(turn);
+      ref = turnToolContext(turn);
       toolAbort = new AbortController();
       ref.abortSignal = toolAbort.signal;
       tools = toolsEnabled ? asTools(ref, toolOptions(opts, turn)) : [];

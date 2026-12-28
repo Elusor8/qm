@@ -4,6 +4,7 @@ import { CONFIG_DEFAULTS, type Config } from "../config.ts";
 import type { CronFireLogEntry, EntryType, ScopeId } from "../types.ts";
 import type { ToolContext, PublishInput, PublishAudienceDescriptor, ShareDirective } from "../tools/primitives.ts";
 import type { GapWork } from "../sessions/session-store.ts";
+import type { HarnessTurnInput } from "./harness.ts";
 import { NeedsApproval, CommandDenied } from "../tools/primitives.ts";
 import { classifyScopeLabel } from "../classify/scope-classifier.ts";
 import type { McpToolDescriptor } from "../mcp/mcp-tool-service.ts";
@@ -84,6 +85,22 @@ export interface ToolContextRef {
     source: string;
   }) => Promise<SecurityScreenVerdict | undefined>;
   toolApprovalGate?: (tool: string) => boolean;
+}
+
+export function turnToolContext(turn: HarnessTurnInput): ToolContextRef {
+  return {
+    current: turn.tools,
+    pendingApprovals: [],
+    pausedOnApproval: false,
+    silentRequested: false,
+    pollFire: Boolean(turn.pollFire),
+    emit: turn.emit,
+    scopeLabel: turn.scopeLabel,
+    orgScopeId: turn.orgScopeId,
+    screenToolResult: turn.screenToolResult,
+    screenExternalContent: turn.screenExternalContent,
+    toolApprovalGate: turn.toolApprovalGate,
+  };
 }
 
 function text(s: string) {

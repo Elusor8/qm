@@ -1,10 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createPiTools, pauseStampAfterToolCall, type ToolContextRef } from "../src/harness/pi-tools.ts";
+import {
+  createPiTools,
+  pauseStampAfterToolCall,
+  turnToolContext,
+  type ToolContextRef,
+} from "../src/harness/pi-tools.ts";
 import { filterHistoryForAudience } from "../src/resolution/context-filter.ts";
 import { CommandDenied, NeedsApproval, type ToolContext } from "../src/tools/primitives.ts";
 import type { EntryType, SessionEntry } from "../src/types.ts";
 import type { SecurityScreenVerdict } from "../src/security/security-posture.ts";
+import type { HarnessTurnInput } from "../src/harness/harness.ts";
 
 function fakeToolContext(sink?: { lastExecOpts?: Parameters<ToolContext["execute"]>[1] }): ToolContext {
   return {
@@ -2298,4 +2304,16 @@ test("a quarantined tool result does not pause the turn — release runs through
   assert.equal(result.content[0]?.text, "[tool output quarantined by Auto security posture]");
   assert.equal(ref.pausedOnApproval, undefined, "the agent keeps going with the stub");
   assert.equal(ref.pendingApprovals!.length, 0, "the release card is raised by the orchestrator, not the tool layer");
+});
+
+test("the tool context every harness shares carries both screens and the approval gate", () => {
+  const turn = {
+    screenToolResult: async () => true,
+    screenExternalContent: async () => ({ decision: "auto" }),
+    toolApprovalGate: () => true,
+  } as unknown as HarnessTurnInput;
+  const ref = turnToolContext(turn);
+  assert.equal(ref.screenToolResult, turn.screenToolResult);
+  assert.equal(ref.screenExternalContent, turn.screenExternalContent);
+  assert.equal(ref.toolApprovalGate, turn.toolApprovalGate);
 });
