@@ -339,11 +339,7 @@ export function createAgentConversationProjectionService(
     return link;
   }
 
-  async function readAudience(
-    server: McpServer,
-    candidates: ProjectionPendingBinding[],
-    restarted: Set<string>,
-  ): Promise<void> {
+  async function readAudience(server: McpServer, candidates: ProjectionPendingBinding[]): Promise<void> {
     const audience = audienceFor(server);
     const context = candidates[0];
     if (!audience || !context || !server.zipviz) return;
@@ -372,11 +368,9 @@ export function createAgentConversationProjectionService(
         );
       } catch (error) {
         const code = String((error as { code?: unknown }).code ?? "");
-        if (restarted.has(audienceKey) || !checkpoint.afterCursor || !["E_STALE_CURSOR", "E_BAD_CURSOR"].includes(code))
-          throw error;
-        restarted.add(audienceKey);
-        if (!(await readers.reset(audience, checkpoint.version, code, errMessage(error)))) return;
-        continue;
+        if (!checkpoint.afterCursor || !["E_STALE_CURSOR", "E_BAD_CURSOR"].includes(code)) throw error;
+        await readers.reset(audience, checkpoint.version, code, errMessage(error));
+        return;
       }
       const jobs: ProjectionOutboxJob[] = [];
       const quarantined: ProjectionSkipMarker[] = [];
@@ -518,12 +512,11 @@ export function createAgentConversationProjectionService(
         void lost.then(() => {
           leaseLost = true;
         });
-        const restarted = new Set<string>();
         for (const server of await deps.mcpServers.list()) {
           if (leaseLost || stopping) break;
           const candidates = await contexts(server);
           if (candidates.length)
-            await readAudience(server, candidates, restarted).catch((error) =>
+            await readAudience(server, candidates).catch((error) =>
               swallow(`conversation projection reader ${server.id}`, error),
             );
         }

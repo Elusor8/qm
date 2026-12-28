@@ -265,7 +265,10 @@ test("a newer gap holds again after an earlier release, and a replayed gap does 
   await accept([], [gap(4)]);
   assert.equal(await store.held(key, "subscription-1"), false);
   await accept([], [gap(6)]);
+  await accept([], [gap(7)]);
   assert.equal(await store.held(key, "subscription-1"), true);
+  assert.equal(await store.releaseGap(audience, "msg-1", "operator accepted incomplete history"), true);
+  assert.ok((await store.skips(audience)).every((row) => row.releasedAt !== undefined));
   await accept([job(9)], [gap(8)]);
   await accept([], [gap(8)]);
   assert.equal(await store.held(key, "subscription-1"), false);

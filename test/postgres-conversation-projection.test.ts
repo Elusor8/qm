@@ -161,6 +161,16 @@ test("Postgres gap holds follow the newest revision, whichever version of the co
   await rewriteRevision(null);
   await accept([], [gap(10)]);
   assert.equal(await held(), true);
+
+  await accept([replay(10)], []);
+  assert.equal(await held(), false);
+  await pg.query(
+    "INSERT INTO agent_conversation_projection_skips(audience_key,projection_revision,msg_id,code,created_at) VALUES($1,12,'gap-msg','E_RETAINED_EVENT_GAP',$2)",
+    [key, Date.now()],
+  );
+  assert.equal(await store.releaseGap(gapAudience, "gap-msg", "operator accepted incomplete history"), true);
+  await accept([], [gap(12)]);
+  assert.equal(await held(), false);
 });
 
 test("Postgres gap learns its conversation from an older turn, without being released", { skip }, async () => {
@@ -234,6 +244,41 @@ test("Postgres accepted work keeps its first binding when a later revision repla
   assert.deepEqual(await accepted(), { event: "second", binding: { sessionId: "open" } });
   await read(3, { event: "third", binding: { sessionId: "newer" } });
   assert.deepEqual(await accepted(), { event: "third", binding: { sessionId: "open" } });
+});
+
+test("Postgres expired work read again starts a new retention period", { skip }, async () => {
+  const expiredAudience = { ...audience, externalPrincipalRef: "expired-reader" };
+  const key = projectionReaderAudienceKey(expiredAudience);
+  const store = createPostgresProjectionReaderStore(URL!);
+  const read = async (createdAt: number) =>
+    store.acceptPage({
+      audience: expiredAudience,
+      expectedVersion: (await store.get(expiredAudience)).version,
+      jobs: [
+        {
+          id: "expired:event",
+          audienceKey: key,
+          eventId: "expired-event",
+          projectionRevision: 1,
+          destinationRevision: 0,
+          payload: { createdAt },
+          createdAt,
+          availableAt: createdAt,
+          attempts: 0,
+          state: "ready",
+          subscriptionKey: "expired-subscription",
+          msgId: "expired-msg",
+        },
+      ],
+      skips: [],
+      afterCursor: "cursor",
+    });
+  await read(5);
+  await store.prune(10);
+  await read(20);
+  await store.prune(10);
+  const row = (await store.allOutbox(500)).find((job) => job.id === "expired:event");
+  assert.deepEqual([row?.state, row?.payload], ["ready", { createdAt: 20 }]);
 });
 
 test("Postgres concurrent reader versions cannot regress accepted progress", { skip }, async () => {

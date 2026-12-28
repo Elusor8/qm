@@ -192,6 +192,7 @@ for (const code of ["E_BAD_CURSOR", "E_STALE_CURSOR"]) {
     identityChanged = true;
     reads.length = 0;
     await built.conversationProjection.sweep();
+    await built.conversationProjection.sweep();
     assert.deepEqual(reads, [{ afterCursor: "before-1" }, { afterCursor: undefined }]);
     assert.deepEqual(await turns(), [2]);
     assert.equal((await reader()).afterCursor, "after-2");
@@ -212,12 +213,12 @@ test(
     );
     reads.length = 0;
     await built.conversationProjection.sweep();
-    assert.deepEqual(reads, [{ afterCursor: "page-1" }, { afterCursor: undefined }, { afterCursor: "page-1" }]);
+    assert.deepEqual(reads, [{ afterCursor: undefined }, { afterCursor: "page-1" }]);
     assert.deepEqual(await turns(), [1]);
   },
 );
 
-test("servers that share a reader share its one restart per sweep", async (t) => {
+test("servers that share a reader each start it again at most once per sweep", async (t) => {
   const { built, reads, addServer } = await readerAgainst(t, ({ afterCursor }) =>
     afterCursor ? { refuse: "E_STALE_CURSOR" } : { events: [event(1, "us", 1)], cursor: "page-1", hasMore: true },
   );
@@ -226,14 +227,14 @@ test("servers that share a reader share its one restart per sweep", async (t) =>
   await built.conversationProjection.sweep();
   assert.deepEqual(
     reads.map((read) => read.afterCursor),
-    ["page-1", undefined, "page-1", "page-1"],
+    [undefined, "page-1", undefined, "page-1"],
   );
 });
 
 test("a mailbox that keeps refusing cannot keep a waiting turn from being tried again", async (t) => {
   const delivered = Array.from({ length: 50 }, (_, index) => event(index + 1, index % 2 ? "them" : "us", index + 1));
   let refusing = false;
-  const { built, turns } = await readerAgainst(t, ({ afterCursor }) => {
+  const { built, reads, turns } = await readerAgainst(t, ({ afterCursor }) => {
     if (!afterCursor) return { events: delivered, cursor: "page-1", hasMore: true };
     if (refusing) return { refuse: "E_STALE_CURSOR" };
     return { events: afterCursor === "page-1" ? [event(51, "us", 51)] : [], cursor: "page-2" };
@@ -249,9 +250,11 @@ test("a mailbox that keeps refusing cannot keep a waiting turn from being tried 
   assert.equal((await turns()).includes(51), false);
 
   refusing = true;
+  reads.length = 0;
   await sleep(1_100);
   for (let sweeps = 0; sweeps < 8; sweeps += 1) await built.conversationProjection.sweep();
   assert.equal((await turns()).includes(51), true);
+  assert.ok(reads.filter((read) => !read.afterCursor).length > 1);
 });
 
 test("a read that a reset overtakes leaves the newer session's binding in place", async (t) => {
@@ -301,9 +304,23 @@ test("a refused read that a reset overtakes waits for the next sweep", async (t)
   assert.deepEqual(await turns(), [1]);
 });
 
+test("a conversation first read after a restart gets the session that is open by then", async (t) => {
+  let refusing = false;
+  const { built, turns } = await readerAgainst(t, async ({ afterCursor }) => {
+    if (!refusing) return { events: [], cursor: "start" };
+    if (afterCursor !== "start") return { events: [event(1, "us", 1)], cursor: "after-1" };
+    await openConversation(built, "session-newer");
+    return { refuse: "E_BAD_CURSOR" };
+  });
+  refusing = true;
+  for (let sweeps = 0; sweeps < 5 && !(await turns()).length; sweeps += 1) await built.conversationProjection.sweep();
+  const link = await built.conversationLinks.get({ owner: "U1", mailbox, conversationId });
+  assert.equal(link?.openerSessionId, "session-newer");
+});
+
 for (const [replayed, revision] of [
   ["the same revision", 33],
-  ["a later revision", 34],
+  ["a later revision", 35],
 ] as const)
   test(`an accepted turn read again at ${replayed} keeps the session that was open first`, async (t) => {
     const elsewhere = Array.from({ length: 32 }, (_, index) => ({
@@ -315,10 +332,14 @@ for (const [replayed, revision] of [
     }));
     let replaying = false;
     const { built, turns, reader } = await readerAgainst(t, ({ afterCursor }) => ({
-      events: afterCursor ? [] : [...elsewhere, event(1, "us", replaying ? revision : 33)],
+      events: afterCursor
+        ? []
+        : [...elsewhere, ...(replaying ? [event(2, "them", 34)] : []), event(1, "us", replaying ? revision : 33)],
       cursor: "page-1",
     }));
     replaying = true;
+    let clock = Date.now();
+    t.mock.method(Date, "now", () => (clock += 1));
     const link = () => built.conversationLinks.get({ owner: "U1", mailbox, conversationId });
     assert.equal(await link(), null);
 
@@ -326,7 +347,7 @@ for (const [replayed, revision] of [
     await openConversation(built, "session-newer");
     for (let sweeps = 0; sweeps < 5 && !(await link()); sweeps += 1) await built.conversationProjection.sweep();
     assert.equal((await link())?.openerSessionId, "session-open");
-    assert.deepEqual(await turns(), [1]);
+    assert.equal((await turns())[0], 1);
     assert.deepEqual(
       (await built.conversationProjection.diagnostics()).pendingBindings.map((row) => row.sessionId),
       ["session-newer"],
