@@ -104,7 +104,8 @@ export function createMockHarness(): Harness {
         const firstLine = turn.input.split("\n")[0]?.trim() ?? "";
         const whyCmd = /<why>\s*(![^<\n]+)/.exec(turn.input)?.[1]?.trim();
         const addressedCmd = /<addressed-messages[^>]*>\s*<message[^>]*>\s*(![^<\n]+)/.exec(turn.input)?.[1]?.trim();
-        const cmd = firstLine.startsWith("<") ? (whyCmd ?? addressedCmd ?? turn.input) : turn.input;
+        const standingCmd = /<standing-orders[^>]*>\s*(![^<\n]+)/.exec(turn.input)?.[1]?.trim();
+        const cmd = firstLine.startsWith("<") ? (whyCmd ?? addressedCmd ?? standingCmd ?? turn.input) : turn.input;
         const command0 = cmd.split("\n")[0]?.trim() ?? "";
         const mcpRest = command0.startsWith("!mcp ") ? command0.slice("!mcp ".length).trim() : null;
         const mcpSplit = mcpRest?.indexOf(" ") ?? -1;
