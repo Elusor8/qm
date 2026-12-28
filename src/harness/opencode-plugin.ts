@@ -67,6 +67,19 @@ function schemaWithMetadata(schema: JsonSchema, value: any): any {
   return result;
 }
 
+const CONSTRAINT_KEYWORDS: Record<string, (keyof JsonSchema)[]> = {
+  string: ["minLength", "maxLength", "pattern"],
+  integer: ["type", "minimum", "maximum"],
+  number: ["minimum", "maximum"],
+  array: ["minItems", "maxItems"],
+};
+
+function withConstraintMetadata(schema: JsonSchema, value: any): any {
+  const keywords = typeof schema.type === "string" ? (CONSTRAINT_KEYWORDS[schema.type] ?? []) : [];
+  const constraints = keywords.filter((name) => schema[name] !== undefined).map((name) => [name, schema[name]]);
+  return constraints.length === 0 ? value : value.meta(Object.fromEntries(constraints));
+}
+
 function union(z: any, members: any[]): any {
   if (members.length === 0) return z.never();
   if (members.length === 1) return members[0];
@@ -174,7 +187,7 @@ function jsonSchemaToZod(z: any, schema: JsonSchema): any {
     default:
       throw new Error(`Unsupported JSON Schema type: ${schema.type}`);
   }
-  return schemaWithMetadata(schema, value);
+  return schemaWithMetadata(schema, withConstraintMetadata(schema, value));
 }
 
 function argumentShape(z: any, schema: JsonSchema): Record<string, any> {
