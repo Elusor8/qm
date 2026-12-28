@@ -58,7 +58,7 @@ test("pg session store: releasing one held request leaves the others held", { sk
   const session = await store.getOrCreateByThread("held-inputs", "dm", scopeId("personal", "U1"));
   const lease = (await store.acquireLease(session.id, "turn")).lease!;
   for (const payload of [
-    { text: "denied", securityTainted: true, heldRequestId: "request-1" },
+    { overheard: true, text: "denied \ud83d", securityTainted: true, heldRequestId: "request-1" },
     { text: "approved", securityTainted: true, heldRequestId: "request-2" },
     { text: "held before requests were recorded", securityTainted: true },
   ])
@@ -70,7 +70,7 @@ test("pg session store: releasing one held request leaves the others held", { sk
     });
 
   assert.equal(await store.clearSecurityTaint(session.id, "request-2"), true);
-  assert.deepEqual(await held(), ["denied", "held before requests were recorded"]);
+  assert.deepEqual(await held(), ["denied \ud83d", "held before requests were recorded"]);
   assert.deepEqual((await store.getEntries(session.id))[1]!.payload, { text: "approved" });
   assert.equal(await store.clearSecurityTaint(session.id), true);
   assert.deepEqual(await held(), []);

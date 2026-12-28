@@ -142,7 +142,8 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
   const now = opts.now ?? (() => Date.now());
   const leaseTtlMs = opts.leaseTtlMs ?? 5 * 60_000;
 
-  const notOverheard = (col: string): string => `(${col}.payload IS NULL OR ${col}.payload !~ '"overheard": ?true')`;
+  const notOverheard = (col: string): string =>
+    `(${col}.payload IS NULL OR ${col}.payload NOT LIKE '%"overheard":true%')`;
   const userTurn = (col: string): string => `${col}.type = 'user' AND ${notOverheard(col)}`;
   const lastActivityExpr = (col: string): string => `COALESCE(${col}.last_activity, ${col}.created_at)`;
   const withinParticipantWindow = (entry: string, participant: string): string =>
@@ -623,14 +624,25 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
     },
 
     async clearSecurityTaint(sessionId, heldRequestId) {
-      const updated = await q(
-        "UPDATE session_entries SET payload = (payload::jsonb - 'securityTainted' - 'heldRequestId')::text " +
-          "WHERE session_id = $1 AND payload LIKE '%\"securityTainted\"%' " +
-          "AND ($2::text IS NULL OR payload::jsonb->>'heldRequestId' = $2) RETURNING 1",
-        [sessionId, heldRequestId ?? null],
-      );
-      if (updated.length > 0) return true;
-      return (await q("SELECT 1 FROM sessions WHERE id = $1", [sessionId])).length === 1;
+      return withPgTransaction(await pool(), async (client) => {
+        const held = await client.query(
+          "SELECT seq, payload FROM session_entries " +
+            "WHERE session_id = $1 AND payload LIKE '%\"securityTainted\"%' ORDER BY seq FOR UPDATE",
+          [sessionId],
+        );
+        for (const row of held.rows) {
+          const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
+          if (heldRequestId !== undefined && payload.heldRequestId !== heldRequestId) continue;
+          delete payload.securityTainted;
+          delete payload.heldRequestId;
+          await client.query("UPDATE session_entries SET payload = $3 WHERE session_id = $1 AND seq = $2", [
+            sessionId,
+            row.seq,
+            jsonbSafeStringify(payload),
+          ]);
+        }
+        return (await client.query("SELECT 1 FROM sessions WHERE id = $1", [sessionId])).rows.length === 1;
+      });
     },
 
     async appendTape(lease, rec: NewTapeRecord): Promise<TapeRecord> {
