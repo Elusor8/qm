@@ -36,19 +36,22 @@ async function operatorDecision(ctx: ApiCtx) {
     sendJson(ctx.res, 400, { error: "bad_request", message: "an explicit operator reason is required" });
     return null;
   }
+  const named = Object.fromEntries(AUDIENCE_FIELDS.map((field) => [field, audience[field]]));
+  const reason = body.reason.trim();
   return {
     actor,
     service,
     body,
-    audience: audience as unknown as ProjectionReaderAudience,
-    reason: `operator ${actor.id}: ${body.reason.trim()}`,
+    audience: named as unknown as ProjectionReaderAudience,
+    reason: `operator ${actor.id}: ${reason}`,
+    detail: JSON.stringify({ reason, audience: named }),
   };
 }
 
 export async function releaseConversationProjectionGap(ctx: ApiCtx): Promise<void> {
   const decision = await operatorDecision(ctx);
   if (!decision) return;
-  const { actor, service, body, audience, reason } = decision;
+  const { actor, service, body, audience, reason, detail } = decision;
   if (typeof body.msgId !== "string")
     return sendJson(ctx.res, 400, { error: "bad_request", message: "msgId required" });
   if (!(await service.releaseGap(audience, body.msgId, reason))) return sendJson(ctx.res, 404, { error: "not_found" });
@@ -57,6 +60,7 @@ export async function releaseConversationProjectionGap(ctx: ApiCtx): Promise<voi
     action: "conversation-projection.gap-release",
     resource: body.msgId,
     scopeLabel: orgScope(ctx.deps),
+    detail,
   });
   return sendJson(ctx.res, 200, { ok: true });
 }
@@ -64,13 +68,14 @@ export async function releaseConversationProjectionGap(ctx: ApiCtx): Promise<voi
 export async function resetConversationProjectionReader(ctx: ApiCtx): Promise<void> {
   const decision = await operatorDecision(ctx);
   if (!decision) return;
-  const { actor, service, audience, reason } = decision;
+  const { actor, service, audience, reason, detail } = decision;
   if (!(await service.resetReader(audience, reason))) return sendJson(ctx.res, 404, { error: "not_found" });
   audit(ctx.deps, {
     principalId: actor.id,
     action: "conversation-projection.reader-reset",
     resource: audience.mailbox,
     scopeLabel: orgScope(ctx.deps),
+    detail,
   });
   return sendJson(ctx.res, 200, { ok: true });
 }

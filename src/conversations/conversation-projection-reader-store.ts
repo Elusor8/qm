@@ -139,6 +139,10 @@ export async function retireLegacyConversationProjection(pg: PgPool): Promise<vo
   });
 }
 
+function recovers(job: ProjectionOutboxJob, marker: ProjectionSkipMarker): boolean {
+  return job.msgId === marker.msgId && job.projectionRevision >= marker.projectionRevision;
+}
+
 function initial(audience: ProjectionReaderAudience): ProjectionReaderCheckpoint {
   return { ...audience, afterCursor: null, version: 0, updatedAt: 0 };
 }
@@ -166,29 +170,31 @@ export function createMemoryProjectionReaderStore(): ProjectionReaderStore {
           updatedAt: Date.now(),
         });
         for (const [holdKey, hold] of holds)
-          if (holdKey.startsWith(`${key}\u0000${job.msgId}\u0000`) && hold.releasedAt === undefined)
+          if (holdKey.startsWith(`${key}\u0000`) && recovers(job, hold) && hold.releasedAt === undefined)
             holds.set(holdKey, { ...hold, releasedAt: Date.now(), resolution: "authoritative recovery" });
       }
+      const recovered = (marker: ProjectionSkipMarker) => input.jobs.some((job) => recovers(job, marker));
       for (const marker of input.skips) {
         if (!["E_RETAINED_EVENT_GAP", "E_PROOF_UNAVAILABLE"].includes(marker.code)) continue;
-        if (input.jobs.some((job) => job.msgId === marker.msgId)) continue;
+        if (recovered(marker)) continue;
         const holdKey = `${key}\u0000${marker.msgId}\u0000${marker.code}`;
         const prior = holds.get(holdKey);
         if (!prior) holds.set(holdKey, structuredClone(marker));
-        else if (prior.releasedAt === undefined && marker.subscriptionKey)
-          holds.set(holdKey, { ...prior, subscriptionKey: marker.subscriptionKey });
+        else if (prior.releasedAt === undefined)
+          holds.set(holdKey, {
+            ...prior,
+            projectionRevision: Math.max(prior.projectionRevision, marker.projectionRevision),
+            ...(marker.subscriptionKey ? { subscriptionKey: marker.subscriptionKey } : {}),
+          });
       }
-      const recovered = new Set(input.jobs.map((job) => job.msgId));
       const nextMarkers = [
         ...(markers.get(key) ?? []).map((marker) =>
-          recovered.has(marker.msgId) && marker.releasedAt === undefined
+          recovered(marker) && marker.releasedAt === undefined
             ? { ...marker, releasedAt: Date.now(), resolution: "authoritative recovery" }
             : marker,
         ),
         ...input.skips.map((marker) =>
-          recovered.has(marker.msgId)
-            ? { ...marker, releasedAt: Date.now(), resolution: "authoritative recovery" }
-            : marker,
+          recovered(marker) ? { ...marker, releasedAt: Date.now(), resolution: "authoritative recovery" } : marker,
         ),
       ]
         .sort((a, b) => a.projectionRevision - b.projectionRevision)
@@ -385,6 +391,11 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
     )`,
     `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS released_at BIGINT`,
     `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS resolution TEXT`,
+    `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS projection_revision BIGINT`,
+    `UPDATE agent_conversation_projection_holds h SET projection_revision=
+      (SELECT MAX(s.projection_revision) FROM agent_conversation_projection_skips s
+       WHERE s.audience_key=h.audience_key AND s.msg_id=h.msg_id AND s.code=h.code)
+     WHERE h.projection_revision IS NULL AND h.released_at IS NULL`,
   ]);
 
   const rowCheckpoint = (audience: ProjectionReaderAudience, row?: Record<string, unknown>) =>
@@ -426,7 +437,7 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
              ON CONFLICT(id) DO UPDATE SET
                projection_revision=EXCLUDED.projection_revision,
                payload=EXCLUDED.payload,
-               available_at=0,
+               available_at=EXCLUDED.available_at,
                attempts=0,
                state=EXCLUDED.state,
                subscription_key=EXCLUDED.subscription_key,
@@ -456,16 +467,18 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
           );
           await client.query(
             `UPDATE agent_conversation_projection_skips SET released_at=$3,resolution='authoritative recovery'
-             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL`,
-            [key, job.msgId, Date.now()],
+             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL AND projection_revision <= $4`,
+            [key, job.msgId, Date.now(), job.projectionRevision],
           );
           await client.query(
             `UPDATE agent_conversation_projection_holds SET released_at=$3,resolution='authoritative recovery'
-             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL`,
-            [key, job.msgId, Date.now()],
+             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL
+               AND COALESCE(projection_revision,0) <= $4`,
+            [key, job.msgId, Date.now(), job.projectionRevision],
           );
         }
         for (const skip of input.skips) {
+          const recovered = input.jobs.some((job) => recovers(job, skip));
           await client.query(
             `INSERT INTO agent_conversation_projection_skips
               (audience_key,projection_revision,msg_id,code,created_at,subscription_key,released_at,resolution)
@@ -477,20 +490,19 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
               skip.code,
               Date.now(),
               skip.subscriptionKey ?? null,
-              input.jobs.some((job) => job.msgId === skip.msgId) ? Date.now() : null,
-              input.jobs.some((job) => job.msgId === skip.msgId) ? "authoritative recovery" : null,
+              recovered ? Date.now() : null,
+              recovered ? "authoritative recovery" : null,
             ],
           );
-          if (
-            ["E_RETAINED_EVENT_GAP", "E_PROOF_UNAVAILABLE"].includes(skip.code) &&
-            !input.jobs.some((job) => job.msgId === skip.msgId)
-          )
+          if (["E_RETAINED_EVENT_GAP", "E_PROOF_UNAVAILABLE"].includes(skip.code) && !recovered)
             await client.query(
               `INSERT INTO agent_conversation_projection_holds
-                (audience_key,msg_id,code,subscription_key,created_at) VALUES($1,$2,$3,$4,$5)
+                (audience_key,msg_id,code,subscription_key,created_at,projection_revision)
+               VALUES($1,$2,$3,$4,$5,$6)
                ON CONFLICT(audience_key,msg_id,code) DO UPDATE SET
-                 subscription_key=COALESCE(EXCLUDED.subscription_key,agent_conversation_projection_holds.subscription_key)`,
-              [key, skip.msgId, skip.code, skip.subscriptionKey ?? null, Date.now()],
+                 subscription_key=COALESCE(EXCLUDED.subscription_key,agent_conversation_projection_holds.subscription_key),
+                 projection_revision=GREATEST(EXCLUDED.projection_revision,agent_conversation_projection_holds.projection_revision)`,
+              [key, skip.msgId, skip.code, skip.subscriptionKey ?? null, Date.now(), skip.projectionRevision],
             );
         }
         await client.query(

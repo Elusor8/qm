@@ -217,3 +217,22 @@ test("rejected delivery processing copies retain provenance but expire message c
   await deliveries.pruneRejectedConversationCopies(Date.now() + 1);
   assert.equal((await deliveries.listShadow({ limit: 200 })).length, 100);
 });
+
+test("replaying an older revision of a message does not release a newer gap", async () => {
+  const store = createMemoryProjectionReaderStore();
+  const key = projectionReaderAudienceKey(audience);
+  const gap = {
+    projectionRevision: 4,
+    msgId: "msg-1",
+    code: "E_RETAINED_EVENT_GAP",
+    subscriptionKey: "subscription-1",
+  };
+  await store.acceptPage({ audience, expectedVersion: 0, jobs: [job(1)], skips: [gap], afterCursor: "cursor-4" });
+  assert.equal(await store.held(key, "subscription-1"), true);
+  await store.acceptPage({ audience, expectedVersion: 1, jobs: [job(1)], skips: [], afterCursor: "cursor-1" });
+  assert.equal(await store.held(key, "subscription-1"), true);
+  assert.equal((await store.skips(audience))[0]!.releasedAt, undefined);
+  await store.acceptPage({ audience, expectedVersion: 2, jobs: [job(5)], skips: [], afterCursor: "cursor-5" });
+  assert.equal(await store.held(key, "subscription-1"), false);
+  assert.equal((await store.skips(audience))[0]!.resolution, "authoritative recovery");
+});

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createInsecureTestServer } from "../src/api/server.ts";
 import { buildApp } from "../src/wiring.ts";
+import { sleep } from "../src/util/async.ts";
 import { testConfig } from "./support/test-config.ts";
 
 const mailbox = "alice.example.viz";
@@ -85,7 +86,27 @@ const refusal = (code: string) => ({
   ],
 });
 
-async function readerAgainst(t: TestContext, answer: (read: Read) => Answer) {
+function openConversation(built: ReturnType<typeof buildApp>, sessionId: string) {
+  return built.conversationProjection.hint(
+    {
+      owner: "U1",
+      ownerScopeId: "personal:U1",
+      threadRef: "slack:U1:open",
+      sessionId,
+      surface: "slack",
+      destination: { type: "principal", target: "U1", audienceScopeId: "personal:U1", onBehalfOf: "U1" },
+    },
+    {
+      name: "zipviz_zipviz_conversation_open",
+      serverId: "zipviz",
+      runtimeContext: { actorId: "U1", threadRef: "slack:U1:open", nativeEventId: "native-open" },
+      args: { mailbox },
+      conversationBinding: { owner: "U1", mailbox, remoteName: "zipviz_conversation_open" },
+    },
+  );
+}
+
+async function readerAgainst(t: TestContext, answer: (read: Read) => Answer | Promise<Answer>) {
   const reads: Read[] = [];
   const realFetch = globalThis.fetch;
   t.mock.method(globalThis, "fetch", async (url: string | URL, init: RequestInit) => {
@@ -97,7 +118,7 @@ async function readerAgainst(t: TestContext, answer: (read: Read) => Answer) {
     else if (request.params.name === "zipviz_conversation_projection_events") {
       const read = { afterCursor: request.params.arguments.after_cursor };
       reads.push(read);
-      const reply = answer(read);
+      const reply = await answer(read);
       result =
         "refuse" in reply
           ? refusal(reply.refuse)
@@ -129,40 +150,27 @@ async function readerAgainst(t: TestContext, answer: (read: Read) => Answer) {
     await built.runtime.stop();
   });
   await built.app.upsertDirectory([{ principalId: "U1", displayName: "Alice", type: "internal" }]);
-  await built.mcpServers.put({
-    id: "zipviz",
-    name: "ZipViz",
-    url: "https://mcp-projection.invalid/mcp",
-    auth: "none",
-    enabled: true,
-    readOnly: false,
-    updatedAt: 0,
-    updatedBy: "U1",
-    zipviz: binding,
-  });
-  await built.mcpToolService.refresh();
-  await built.conversationProjection.hint(
-    {
-      owner: "U1",
-      ownerScopeId: "personal:U1",
-      threadRef: "slack:U1:open",
-      sessionId: "session-open",
-      surface: "slack",
-      destination: { type: "principal", target: "U1", audienceScopeId: "personal:U1", onBehalfOf: "U1" },
-    },
-    {
-      name: "zipviz_zipviz_conversation_open",
-      serverId: "zipviz",
-      runtimeContext: { actorId: "U1", threadRef: "slack:U1:open", nativeEventId: "native-open" },
-      args: { mailbox },
-      conversationBinding: { owner: "U1", mailbox, remoteName: "zipviz_conversation_open" },
-    },
-  );
+  const addServer = async (id: string) => {
+    await built.mcpServers.put({
+      id,
+      name: id,
+      url: "https://mcp-projection.invalid/mcp",
+      auth: "none",
+      enabled: true,
+      readOnly: false,
+      updatedAt: 0,
+      updatedBy: "U1",
+      zipviz: binding,
+    });
+    await built.mcpToolService.refresh();
+  };
+  await addServer("zipviz");
+  await openConversation(built, "session-open");
   await built.conversationProjection.sweep();
   const turns = async () =>
     (await built.deliveries.pending("principal")).map((row) => row.provenance?.conversation?.turn);
   const reader = async () => (await built.conversationProjection.diagnostics()).readers[0]!;
-  return { built, reads, turns, reader };
+  return { built, reads, turns, reader, addServer };
 }
 
 for (const code of ["E_BAD_CURSOR", "E_STALE_CURSOR"]) {
@@ -203,6 +211,65 @@ test(
   },
 );
 
+test("servers that share a reader share its one restart per sweep", async (t) => {
+  const { built, reads, addServer } = await readerAgainst(t, ({ afterCursor }) =>
+    afterCursor ? { refuse: "E_STALE_CURSOR" } : { events: [event(1, "us", 1)], cursor: "page-1", hasMore: true },
+  );
+  await addServer("zipviz-copy");
+  reads.length = 0;
+  await built.conversationProjection.sweep();
+  assert.deepEqual(
+    reads.map((read) => read.afterCursor),
+    ["page-1", undefined, "page-1", "page-1"],
+  );
+});
+
+test("a mailbox that keeps refusing cannot keep a waiting turn from being tried again", async (t) => {
+  const delivered = Array.from({ length: 50 }, (_, index) => event(index + 1, index % 2 ? "them" : "us", index + 1));
+  let refusing = false;
+  const { built, turns } = await readerAgainst(t, ({ afterCursor }) => {
+    if (!afterCursor) return { events: delivered, cursor: "page-1", hasMore: true };
+    if (refusing) return { refuse: "E_STALE_CURSOR" };
+    return { events: afterCursor === "page-1" ? [event(51, "us", 51)] : [], cursor: "page-2" };
+  });
+  const enqueue = built.deliveries.enqueueProjection.bind(built.deliveries);
+  let failures = 0;
+  t.mock.method(built.deliveries, "enqueueProjection", async (input: Parameters<typeof enqueue>[0]) => {
+    if (input.provenance?.conversation?.turn === 51 && failures++ === 0) throw new Error("delivery store is busy");
+    return enqueue(input);
+  });
+  while (failures === 0) await built.conversationProjection.sweep();
+  assert.equal((await turns()).includes(51), false);
+
+  refusing = true;
+  await sleep(1_100);
+  for (let sweeps = 0; sweeps < 8; sweeps += 1) await built.conversationProjection.sweep();
+  assert.equal((await turns()).includes(51), true);
+});
+
+test("a read that a reset overtakes leaves the newer session's binding in place", async (t) => {
+  let overtake = async () => {};
+  let resets = 0;
+  const { built, turns, reader } = await readerAgainst(t, async ({ afterCursor }) => {
+    if (afterCursor === "start") await overtake();
+    return { events: afterCursor || resets ? [event(1, "us", 1)] : [], cursor: "start" };
+  });
+  const { audience } = await reader();
+  overtake = async () => {
+    assert.equal(await built.conversationProjection.resetReader(audience, "a newer session took over"), true);
+    resets += 1;
+    await openConversation(built, "session-newer");
+  };
+  await built.conversationProjection.sweep();
+  const link = () => built.conversationLinks.get({ owner: "U1", mailbox, conversationId });
+  assert.equal(await link(), null);
+  assert.deepEqual(await turns(), []);
+
+  await built.conversationProjection.sweep();
+  assert.equal((await link())?.openerSessionId, "session-newer");
+  assert.deepEqual(await turns(), [1]);
+});
+
 test("any other refusal keeps the reader's place", async (t) => {
   let failing = false;
   const { built, reader } = await readerAgainst(t, () =>
@@ -238,12 +305,19 @@ test("an administrator can make a reader start again, with a reason on record", 
   assert.equal((await reset({ audience, reason: "short" })).status, 400);
   assert.equal((await reset({ audience: { mailbox }, reason })).status, 400);
   assert.equal((await reset({ audience: { ...audience, externalPrincipalRef: "mallory" }, reason })).status, 404);
-  assert.equal((await reset({ audience, reason }, "U1")).status, 403);
+  assert.equal((await reset({ audience, reason }, "U1@default-org")).status, 403);
   assert.equal((await reader()).afterCursor, "cursor-1");
 
   assert.equal((await reset({ audience, reason })).status, 200);
   assert.equal((await reader()).afterCursor, null);
   assert.equal((await reader()).recoveryCode, "OPERATOR_RESET");
+  const recorded = (await built.auditLog.events()).filter(
+    (row) => row.action === "conversation-projection.reader-reset",
+  );
+  assert.deepEqual(
+    recorded.map((row) => [row.principalId, row.resource, JSON.parse(row.detail!)]),
+    [["admin-alice", mailbox, { reason, audience }]],
+  );
 
   reads.length = 0;
   await built.conversationProjection.sweep();

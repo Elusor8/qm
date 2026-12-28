@@ -58,7 +58,6 @@ export interface ProjectionPendingBinding extends ProjectionContext {
 interface ProjectionJobPayload {
   event: ConversationProjectionEvent;
   serverId: string;
-  context?: ProjectionContext;
 }
 
 interface ProjectionEventsPage {
@@ -329,11 +328,15 @@ export function createAgentConversationProjectionService(
     return link;
   }
 
-  async function readAudience(server: McpServer, candidates: ProjectionPendingBinding[]): Promise<void> {
+  async function readAudience(
+    server: McpServer,
+    candidates: ProjectionPendingBinding[],
+    restarted: Set<string>,
+  ): Promise<void> {
     const audience = audienceFor(server);
     const context = candidates[0];
     if (!audience || !context || !server.zipviz) return;
-    let restarted = false;
+    const audienceKey = projectionReaderAudienceKey(audience);
     for (let pages = 0; pages < MAX_PAGES_PER_SWEEP && !stopping; pages += 1) {
       const checkpoint = await readers.get(audience);
       let result: ProjectionEventsPage;
@@ -358,9 +361,10 @@ export function createAgentConversationProjectionService(
         );
       } catch (error) {
         const code = String((error as { code?: unknown }).code ?? "");
-        if (restarted || !checkpoint.afterCursor || !["E_STALE_CURSOR", "E_BAD_CURSOR"].includes(code)) throw error;
+        if (restarted.has(audienceKey) || !checkpoint.afterCursor || !["E_STALE_CURSOR", "E_BAD_CURSOR"].includes(code))
+          throw error;
         await readers.reset(audience, checkpoint.version, code, errMessage(error));
-        restarted = true;
+        restarted.add(audienceKey);
         continue;
       }
       const jobs: ProjectionOutboxJob[] = [];
@@ -368,40 +372,26 @@ export function createAgentConversationProjectionService(
       for (const candidate of result.events) {
         try {
           const event = projectionEvent(candidate, audience);
-          const link = await linkFor(server, event, candidates);
-          const subscriptionKey = agentConversationLinkId({
-            owner: server.zipviz!.actorPrincipalId,
+          const identity = {
+            owner: server.zipviz.actorPrincipalId,
             mailbox: event.mailbox,
             conversationId: event.conversation_id,
-          });
-          const payload: ProjectionJobPayload = {
-            event,
-            serverId: server.id,
-            ...(link
-              ? {
-                  context: {
-                    owner: link.owner,
-                    ownerScopeId: link.ownerScopeId,
-                    threadRef: link.openerThreadRef,
-                    sessionId: link.openerSessionId,
-                    surface: link.surface,
-                    ...(link.destination ? { destination: link.destination } : {}),
-                  },
-                }
-              : {}),
           };
+          const link = await deps.links.get(identity);
+          const payload: ProjectionJobPayload = { event, serverId: server.id };
+          const now = Date.now();
           jobs.push({
-            id: JSON.stringify([projectionReaderAudienceKey(audience), event.event_id]),
-            audienceKey: projectionReaderAudienceKey(audience),
+            id: JSON.stringify([audienceKey, event.event_id]),
+            audienceKey,
             eventId: event.event_id,
             projectionRevision: event.projection_revision,
             destinationRevision: link?.createdAt ?? 0,
             payload,
-            createdAt: Date.now(),
-            availableAt: 0,
+            createdAt: now,
+            availableAt: now,
             attempts: 0,
             state: link ? "ready" : "awaiting_binding",
-            subscriptionKey,
+            subscriptionKey: agentConversationLinkId(identity),
             msgId: event.msg_id,
           });
         } catch (error) {
@@ -455,7 +445,7 @@ export function createAgentConversationProjectionService(
           await readers.defer(job.id, job.projectionRevision, Date.now(), "subscription held by gap");
           continue;
         }
-        const context: ProjectionContext = payload.context ?? {
+        const context: ProjectionContext = {
           owner: link.owner,
           ownerScopeId: link.ownerScopeId,
           threadRef: link.openerThreadRef,
@@ -523,11 +513,12 @@ export function createAgentConversationProjectionService(
         void lost.then(() => {
           leaseLost = true;
         });
+        const restarted = new Set<string>();
         for (const server of await deps.mcpServers.list()) {
           if (leaseLost || stopping) break;
           const candidates = await contexts(server);
           if (candidates.length)
-            await readAudience(server, candidates).catch((error) =>
+            await readAudience(server, candidates, restarted).catch((error) =>
               swallow(`conversation projection reader ${server.id}`, error),
             );
         }
