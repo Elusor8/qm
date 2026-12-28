@@ -135,6 +135,7 @@ export class CodexAppServer {
   private readonly cancelledRequestIds = new Set<JsonRpcId>();
   private writeTail = Promise.resolve();
   private eventTail = Promise.resolve();
+  private requestTail = Promise.resolve();
   private stderr = "";
   private closed = false;
   private closeError: Error | null = null;
@@ -153,12 +154,7 @@ export class CodexAppServer {
     });
     const lines = createInterface({ input: this.process.stdout! });
     lines.on("line", (line) => {
-      this.eventTail = this.eventTail
-        .then(() => this.receive(line))
-        .catch((error) => {
-          this.failAll(error instanceof Error ? error : new Error(String(error)));
-          this.process.kill("SIGTERM");
-        });
+      this.eventTail = this.eventTail.then(() => this.receive(line)).catch((error) => this.abandon(error));
     });
     this.process.stderr?.on("data", (chunk: Buffer) => {
       this.stderr = `${this.stderr}${chunk.toString()}`.slice(-16_384);
@@ -297,12 +293,24 @@ export class CodexAppServer {
       await this.options.onNotification(message.method, message.params);
       return;
     }
+    const { id, method, params } = message;
+    this.requestTail = this.requestTail
+      .then(() => this.answer(id, method, params))
+      .catch((error) => this.abandon(error));
+  }
+
+  private async answer(id: JsonRpcId, method: string, params: unknown): Promise<void> {
     try {
-      const result = await this.options.onRequest(message.method, message.params);
-      await this.send({ id: message.id, result });
+      const result = await this.options.onRequest(method, params);
+      await this.send({ id, result });
     } catch (error) {
-      await this.send({ id: message.id, error: { code: -32000, message: errMessage(error) } });
+      await this.send({ id, error: { code: -32000, message: errMessage(error) } });
     }
+  }
+
+  private abandon(error: unknown): void {
+    this.failAll(error instanceof Error ? error : new Error(String(error)));
+    this.process.kill("SIGTERM");
   }
 
   private send(message: JsonRpcMessage): Promise<void> {

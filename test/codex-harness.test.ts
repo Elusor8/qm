@@ -157,12 +157,19 @@ const rl = readline.createInterface({ input: process.stdin });
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 const paths = ["flagged.txt", "notes.txt"];
 const outputs = [];
+let threads = 0;
 const readNext = () => send({ id: "read-" + outputs.length, method: "item/tool/call", params: { threadId: "thread-read", turnId: "turn-read", callId: "read-" + outputs.length, tool: "read", arguments: { path: paths[outputs.length] } } });
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") return send({ id: msg.id, result: {} });
   if (msg.method === "initialized") return;
-  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thread-read" } } });
+  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: threads++ ? "thread-screen-" + threads : "thread-read" } } });
+  if (msg.method === "turn/start" && msg.params.threadId !== "thread-read") {
+    const turnId = msg.params.threadId;
+    const decision = JSON.stringify(msg.params.input).includes("PLANTED") ? "strict" : "auto";
+    send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
+    return send({ method: "turn/completed", params: { threadId: turnId, turn: { id: turnId, status: "completed", items: [{ type: "agentMessage", text: JSON.stringify({ decision, reason: "test" }), phase: "final_answer" }] } } });
+  }
   if (msg.method === "turn/start") {
     send({ id: msg.id, result: { turn: { id: "turn-read", status: "inProgress", items: [] } } });
     return readNext();
@@ -982,7 +989,7 @@ test("Codex interrupts the provider after a terminal QM tool", async (t) => {
   );
 });
 
-test("Codex never receives tool output the security screen flags", async (t) => {
+test("Codex never receives tool output that its own model flags on the same app-server", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "qm-codex-screen-test-"));
   const harness = createCodexHarness({
     binaryPath: readingCodexBinary(dir),
@@ -1014,6 +1021,11 @@ test("Codex never receives tool output the security screen flags", async (t) => 
     },
     recordModelCall: () => {},
     ...flaggedRead(),
+    screenToolResult: async (_tool, payload) => {
+      const signal = AbortSignal.timeout(5_000);
+      const verdict = await harness.models.screenSecurity!({ payload, signal, recordModelCall: () => {} });
+      return verdict?.decision !== "strict";
+    },
   });
   assertFlaggedReadHeldBack(result.reply, entries);
 });
