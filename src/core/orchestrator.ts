@@ -59,6 +59,7 @@ import type { GapWork, HarnessLlmRequestRecord, HarnessTurnResult } from "../har
 import { forModelContext, isHumanOnlyEntry } from "../harness/context-compaction.ts";
 import {
   renderSecurityPolicyPrompt,
+  MAX_SCREENED_CONTENT_CHARS,
   securityScreenPayloads,
   toolResultScreenLabel,
   toolResultScreenPayloads,
@@ -164,7 +165,11 @@ import {
   renderStandingObligations,
 } from "./orchestrator/prompt-blocks.ts";
 import { createCompaction } from "./orchestrator/compaction.ts";
-import { createSecurityClassifier, oversizeVerdict, screenPayloadParts } from "./orchestrator/security-screen.ts";
+import {
+  createPayloadPartScreener,
+  createSecurityClassifier,
+  oversizeVerdict,
+} from "./orchestrator/security-screen.ts";
 import { createTurnSandboxes } from "./orchestrator/sandboxes.ts";
 import { createSurfaceToolDeps, type SpineState } from "./orchestrator/surface-tools.ts";
 
@@ -266,6 +271,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
   }
 
   const classifySecurityData = createSecurityClassifier(deps);
+  const screenPayloadParts = createPayloadPartScreener(deps);
 
   async function generateAndStoreTitle(
     sessionId: string,
@@ -1035,7 +1041,9 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       };
       const quarantineFullText = (payload: string): string => {
         const cleaned = payload.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, " ").trim();
-        return cleaned.length > 16_000 ? `${cleaned.slice(0, 16_000)}…` : cleaned;
+        return cleaned.length > MAX_SCREENED_CONTENT_CHARS
+          ? `${cleaned.slice(0, MAX_SCREENED_CONTENT_CHARS)}… [first ${MAX_SCREENED_CONTENT_CHARS} of ${cleaned.length} characters shown]`
+          : cleaned;
       };
       const brokeredTools = deps.brokeredTools ?? [];
       const cutoverModes = new Map<string, DeviceFlowCutoverMode>();
@@ -2074,12 +2082,17 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                 turnInboxDir,
                 securityPolicy.inboundScreening === "external" &&
                   (deps.securityScreener || deps.harness.models.screenSecurity)
-                  ? ({ content }) =>
-                      classifySecurityData(content, actor.id, scopeId, undefined, {
-                        hook: "tool_response",
-                        surface: "inbound_file",
-                        origin: input.origin.kind,
-                      })
+                  ? async ({ content }) => {
+                      const payloads = toolResultScreenPayloads("inbound_file", content);
+                      if (!payloads) return oversizeVerdict();
+                      return screenPayloadParts(payloads, (part) =>
+                        classifySecurityData(part, actor.id, scopeId, undefined, {
+                          hook: "tool_response",
+                          surface: "inbound_file",
+                          origin: input.origin.kind,
+                        }),
+                      );
+                    }
                   : undefined,
               )
             : { metas: [], images: [], tooMany: [], unavailable: [], blocked: [], unscreened: [] };

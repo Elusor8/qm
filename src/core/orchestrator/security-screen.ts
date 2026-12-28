@@ -28,18 +28,23 @@ export const oversizeVerdict = (): SecurityScreenVerdict => ({
 
 const SCREEN_BATCH = 4;
 
-export async function screenPayloadParts(
-  payloads: readonly string[],
-  classify: (payload: string) => Promise<SecurityScreenVerdict | undefined>,
-): Promise<SecurityScreenVerdict> {
-  let unscreened: SecurityScreenVerdict | undefined;
-  for (let start = 0; start < payloads.length; start += SCREEN_BATCH) {
-    for (const verdict of await Promise.all(payloads.slice(start, start + SCREEN_BATCH).map(classify))) {
-      if (verdict?.decision === "strict") return verdict;
-      if (!verdict || verdict.unscreened) unscreened ??= verdict ?? unscreenedVerdict();
+export function createPayloadPartScreener(deps: Pick<OrchestratorDeps, "securityScreenTimeoutMs">) {
+  const timeoutMs = deps.securityScreenTimeoutMs ?? DEFAULT_SECURITY_SCREEN_TIMEOUT_MS;
+  return async function screenPayloadParts(
+    payloads: readonly string[],
+    classify: (payload: string) => Promise<SecurityScreenVerdict | undefined>,
+  ): Promise<SecurityScreenVerdict> {
+    const startedAt = Date.now();
+    let unscreened: SecurityScreenVerdict | undefined;
+    for (let start = 0; start < payloads.length; start += SCREEN_BATCH) {
+      for (const verdict of await Promise.all(payloads.slice(start, start + SCREEN_BATCH).map(classify))) {
+        if (verdict?.decision === "strict") return verdict;
+        if (!verdict || verdict.unscreened) unscreened ??= verdict ?? unscreenedVerdict();
+      }
+      if (unscreened && Date.now() - startedAt >= timeoutMs) break;
     }
-  }
-  return unscreened ?? { decision: "auto" };
+    return unscreened ?? { decision: "auto" };
+  };
 }
 
 export type SecurityClassifier = (
