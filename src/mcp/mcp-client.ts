@@ -103,7 +103,7 @@ export function mcpResultText(result: McpToolResult): string {
     .trim();
 }
 
-export class McpCallError extends Error {
+class McpCallError extends Error {
   readonly code?: string;
   constructor(message: string, code?: string) {
     super(message);
