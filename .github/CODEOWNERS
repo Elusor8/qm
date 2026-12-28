@@ -1,17 +1,20 @@
 /.dockerignore @stumcc8
+/.gitattributes @stumcc8
 /.github/ @stumcc8
 /.node-version @stumcc8
 /.npmrc @stumcc8
+/aws/ @stumcc8
 /cli/ @stumcc8
 /deploy/ @stumcc8
 /fly/ @stumcc8
 /package-lock.json @stumcc8
 /package.json @stumcc8
-/plugins/*/package-lock.json @stumcc8
-/plugins/*/package.json @stumcc8
-/plugins/*/tsconfig.json @stumcc8
-/plugins/onboarding/ @stumcc8
-/plugins/web-ui/vite.config.ts @stumcc8
+/plugins/ @stumcc8
+/plugins/*/src/
+/plugins/*/test/
+/plugins/admin/public/
+/plugins/web-ui/index.html
+/plugins/web-ui/server/
 /scripts/aws-build-sandbox-image.ts @stumcc8
 /scripts/predeploy-db-snapshot.sh @stumcc8
 /scripts/prod-deploy-guard.sh @stumcc8
