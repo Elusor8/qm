@@ -12,7 +12,7 @@ import { buildApp, type BuiltApp } from "../src/wiring.ts";
 import { scopeId } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
 
-const SECRET = "synthetic-webhook-secret";
+const SECRET = "synthetic-webhook-secret-for-tests";
 const MUTATING_TOOL = "crm_update_record";
 const NAMESPACED_TOOL = `crm_${MUTATING_TOOL}`;
 

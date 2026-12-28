@@ -1,5 +1,7 @@
 import type { RecipientConsent, Webhook } from "../types.ts";
+import { isStrongSigningSecret, MIN_SIGNING_SECRET_LENGTH } from "../auth/source-auth.ts";
 import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
+import type { MapSecrets } from "../persistence/sealed-map.ts";
 import {
   assertNoEscalation,
   buildTriggerBase,
@@ -28,12 +30,20 @@ export interface WebhookStore {
   recordFire(id: string, info: { at: number; deliveryId?: string; error?: string }): Promise<void>;
 }
 
+export const mapWebhookSecrets: MapSecrets<Webhook> = (webhook, change) =>
+  webhook.verification?.secret
+    ? { ...webhook, verification: { ...webhook.verification, secret: change(webhook.verification.secret) } }
+    : webhook;
+
 export function createWebhookStore(backing: DurableMap<Webhook> = createMemoryMap<Webhook>()): WebhookStore {
   return {
     async create(input) {
       assertNoEscalation(input);
       if (!getVerifier(input.verification.scheme) || !input.verification.secret) {
         throw new Error("webhook verification requires a supported signed scheme and secret");
+      }
+      if (!isStrongSigningSecret(input.verification.secret)) {
+        throw new Error(`webhook signing secret must be at least ${MIN_SIGNING_SECRET_LENGTH} characters`);
       }
       if (
         input.filters?.some(

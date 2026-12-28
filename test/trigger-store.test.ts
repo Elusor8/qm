@@ -34,7 +34,7 @@ test("webhook store enforces the shared anti-escalation guard at create time", a
   const base = {
     ownerScopeId: scopeId("personal", "U1"),
     action: "triage",
-    verification: { scheme: "github" as const, secret: "s" },
+    verification: { scheme: "github" as const, secret: "synthetic-signing-secret".repeat(2) },
   };
   await assert.rejects(store.create({ ...base, owner: "U2", createdBy: "U1" }), /consent/);
   const wh = await store.create({ ...base, owner: "U2", createdBy: "U1", ownerConsentedAt: Date.now() });

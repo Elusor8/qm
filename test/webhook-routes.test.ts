@@ -13,7 +13,7 @@ import { buildApp } from "../src/wiring.ts";
 import { testConfig } from "./support/test-config.ts";
 
 const SECRET = "core-signing-secret".repeat(3);
-const HOOK_SECRET = "hook-secret";
+const HOOK_SECRET = "hook-secret".repeat(3);
 
 function start(signingSecret?: string, publicUrl?: string): { base: string; close: () => Promise<void> } {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "wh-")) }));

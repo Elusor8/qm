@@ -4,12 +4,14 @@ import { createWebhookStore } from "../src/webhooks/webhook-store.ts";
 import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { scopeId, type Webhook } from "../src/types.ts";
 
+const HOOK_SECRET = "synthetic-signing-secret".repeat(2);
+
 const base = {
   ownerScopeId: scopeId("personal", "U1"),
   owner: "U1",
   createdBy: "U1",
   action: "triage the issue",
-  verification: { scheme: "github" as const, secret: "s" },
+  verification: { scheme: "github" as const, secret: HOOK_SECRET },
 };
 
 test("create stores an enabled webhook with a generated id", async () => {
@@ -82,7 +84,7 @@ test("create does NOT dedup when any keyed field differs (distinct requests stay
   const store = createWebhookStore();
   const a = await store.create(base);
   const diffAction = await store.create({ ...base, action: "do something else" });
-  const diffVerification = await store.create({ ...base, verification: { scheme: "stripe", secret: "s" } });
+  const diffVerification = await store.create({ ...base, verification: { scheme: "stripe", secret: HOOK_SECRET } });
   const diffFilters = await store.create({ ...base, filters: [{ path: "action", in: ["opened"] }] });
   const diffDest = await store.create({ ...base, destination: { type: "slack", target: "C1" } });
   const ids = new Set([a.id, diffAction.id, diffVerification.id, diffFilters.id, diffDest.id]);
@@ -116,7 +118,7 @@ test("re-creating a byte-identical disabled webhook re-enables it", async () => 
     owner: "U1",
     createdBy: "U1",
     action: "triage",
-    verification: { scheme: "github" as const, secret: "s1" },
+    verification: { scheme: "github" as const, secret: `${HOOK_SECRET}-1` },
   };
   const first = await store.create(input);
   await store.setEnabled(first.id, false);
@@ -124,4 +126,16 @@ test("re-creating a byte-identical disabled webhook re-enables it", async () => 
   assert.equal(second.id, first.id);
   assert.equal(second.enabled, true);
   assert.equal((await store.get(first.id))?.enabled, true);
+});
+
+test("create refuses a signing secret shorter than 32 characters, spaces not counted", async () => {
+  const store = createWebhookStore();
+  for (const secret of ["short", "x".repeat(31), "x".repeat(31).padEnd(40)]) {
+    await assert.rejects(
+      store.create({ ...base, verification: { scheme: "github", secret } }),
+      /webhook signing secret must be at least 32 characters/,
+    );
+  }
+  assert.deepEqual(await store.list(), []);
+  assert.ok(await store.create({ ...base, verification: { scheme: "slack", secret: "x".repeat(32) } }));
 });

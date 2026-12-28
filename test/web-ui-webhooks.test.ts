@@ -13,6 +13,7 @@ import { buildApp } from "../src/wiring.ts";
 import { testConfig } from "./support/test-config.ts";
 
 const SECRET = "core-signing-secret".repeat(3);
+const MY_OWN_SECRET = "my-own-secret".repeat(3);
 const PUBLIC = "https://core.public.example";
 
 const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "webui-wh-")) }));
@@ -119,7 +120,7 @@ test("removed Project members cannot list or disable their former Project webhoo
     owner: "hook-owner",
     createdBy: "hook-owner",
     action: "project hook",
-    verification: { scheme: "github", secret: "project-secret" },
+    verification: { scheme: "github", secret: "project-secret".repeat(3) },
   });
 
   const before = (await (await fetch(`${webBase}/api/webhooks`, asUser("hook-owner"))).json()) as {
@@ -154,12 +155,12 @@ test("a provided secret is passed through verbatim (no auto-generation)", async 
     `${webBase}/api/webhooks`,
     asUser("carol", {
       method: "POST",
-      body: JSON.stringify({ action: "notify", verification: { scheme: "hmac-sha256", secret: "my-own-secret" } }),
+      body: JSON.stringify({ action: "notify", verification: { scheme: "hmac-sha256", secret: MY_OWN_SECRET } }),
     }),
   );
   assert.equal(createRes.status, 200);
   const created = (await createRes.json()) as { webhook: { verification: { secret?: string } } };
-  assert.equal(created.webhook.verification.secret, "my-own-secret");
+  assert.equal(created.webhook.verification.secret, MY_OWN_SECRET);
 });
 
 test("webhook routes require a signed-in principal (401 without a cookie)", async () => {

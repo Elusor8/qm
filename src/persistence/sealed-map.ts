@@ -1,0 +1,55 @@
+import { decryptSecret, encryptSecret, type SecretKey } from "../connectors/connector-client-store.ts";
+import { swallow } from "../util/errors.ts";
+import type { DurableMap } from "./durable-map.ts";
+
+const SEALED_PREFIX = "sealed:";
+
+export type MapSecrets<T> = (value: T, change: (secret: string) => string | undefined) => T;
+
+export interface SealedMap<T> extends DurableMap<T> {
+  sealExisting(): Promise<number>;
+}
+
+export function createSealedMap<T>(backing: DurableMap<T>, mapSecrets: MapSecrets<T>, key: SecretKey): SealedMap<T> {
+  const isSealed = (secret: string) => secret.startsWith(SEALED_PREFIX);
+  const sealSecret = (secret: string) => `${SEALED_PREFIX}${encryptSecret(secret, key)}`;
+  const openSecret = (secret: string): string | undefined => {
+    if (!isSealed(secret)) return secret;
+    try {
+      return decryptSecret(secret.slice(SEALED_PREFIX.length), key);
+    } catch (error) {
+      swallow("sealed map: stored secret does not open under the current key", error);
+      return undefined;
+    }
+  };
+  const seal = (value: T) => mapSecrets(value, sealSecret);
+  const open = (value: T) => mapSecrets(value, openSecret);
+  const openOrNull = (value: T | null) => (value === null ? null : open(value));
+
+  return {
+    all: async () => (await backing.all()).map(open),
+    entries: async () => (await backing.entries()).map(([id, value]) => [id, open(value)]),
+    get: async (id) => openOrNull(await backing.get(id)),
+    put: (id, value) => backing.put(id, seal(value)),
+    putIfAbsent: async (id, value) => open(await backing.putIfAbsent(id, seal(value))),
+    merge: async (id, patch) => openOrNull(await backing.merge(id, seal(patch as T))),
+    delete: (id) => backing.delete(id),
+    take: async (id) => openOrNull(await backing.take(id)),
+    async sealExisting() {
+      let sealed = 0;
+      for (const [id, value] of await backing.entries()) {
+        let hasPlaintext = false;
+        mapSecrets(value, (secret) => {
+          hasPlaintext ||= !isSealed(secret);
+          return secret;
+        });
+        if (!hasPlaintext) continue;
+        await backing.update!(id, (current) =>
+          mapSecrets(current, (secret) => (isSealed(secret) ? secret : sealSecret(secret))),
+        );
+        sealed += 1;
+      }
+      return sealed;
+    },
+  };
+}

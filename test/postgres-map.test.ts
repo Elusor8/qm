@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createPostgresMapFactory } from "../src/persistence/durable-map.ts";
 import { createCronStore } from "../src/cron/cron-store.ts";
 import { createPostgresCronFireStore } from "../src/cron/cron-fire-store.ts";
-import { scopeId, type Cron } from "../src/types.ts";
+import { scopeId, type Cron, type Webhook } from "../src/types.ts";
 import {
   createKeychain,
   KeychainError,
@@ -12,6 +12,8 @@ import {
   type KeychainGrant,
 } from "../src/credentials/keychain.ts";
 import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts";
+import { createSealedMap } from "../src/persistence/sealed-map.ts";
+import { createWebhookStore, mapWebhookSecrets } from "../src/webhooks/webhook-store.ts";
 
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the Postgres map tests";
@@ -21,7 +23,7 @@ before(async () => {
   const pg = (await import("pg")).default;
   const p = new pg.Pool({ connectionString: URL });
   await p.query(
-    "DROP TABLE IF EXISTS map_widgets, map_crons, map_cron_fires, map_keychain_creds, map_keychain_grants, map_keychain_asks, process_sessions, durable_map_versions CASCADE",
+    "DROP TABLE IF EXISTS map_widgets, map_crons, map_cron_fires, map_keychain_creds, map_keychain_grants, map_keychain_asks, map_sealed_webhooks, process_sessions, durable_map_versions CASCADE",
   );
   await p.end();
 });
@@ -295,4 +297,37 @@ test("pg map: concurrent keychain instances claim a once grant exactly once", { 
     await first.pool.close();
     await second.pool.close();
   }
+});
+
+test("pg map: a webhook secret never reaches the stored column, old rows included", { skip }, async () => {
+  const { map, pool } = createPostgresMapFactory(URL!);
+  const plain = map<Webhook>("map_sealed_webhooks");
+  const sealed = createSealedMap(
+    plain,
+    mapWebhookSecrets,
+    deriveConnectorKey("synthetic key material", "stored-secrets"),
+  );
+  const column = async () => JSON.stringify(await pool.q("SELECT json FROM map_sealed_webhooks"));
+  const input = (secret: string) => ({
+    ownerScopeId: scopeId("personal", "U1"),
+    owner: "U1",
+    createdBy: "U1",
+    action: "triage",
+    verification: { scheme: "github" as const, secret },
+  });
+  const oldSecret = "old-synthetic-secret".repeat(2);
+  const newSecret = "new-synthetic-secret".repeat(2);
+
+  const old = await createWebhookStore(plain).create(input(oldSecret));
+  assert.ok((await column()).includes(oldSecret));
+  const store = createWebhookStore(sealed);
+  const fresh = await store.create(input(newSecret));
+  assert.equal(await sealed.sealExisting(), 1);
+  assert.equal(await sealed.sealExisting(), 0);
+
+  const stored = await column();
+  assert.ok(!stored.includes(oldSecret) && !stored.includes(newSecret));
+  await store.setEnabled(old.id, false);
+  assert.equal((await store.get(old.id))?.verification.secret, oldSecret);
+  assert.equal((await store.get(fresh.id))?.verification.secret, newSecret);
 });

@@ -12,6 +12,7 @@ import { mintCapabilityToken, CAPABILITY_TTL_MS, type CapabilityClaims } from ".
 import { testConfig } from "./support/test-config.ts";
 
 const SECRET = "route-test-secret".repeat(3);
+const GH_SECRET = "gh-secret".repeat(4);
 
 describe("capability-token control plane (crons + webhooks + SOUL)", () => {
   let server: Server;
@@ -777,7 +778,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
       "/v1/webhooks",
       {
         action: "triage the GitHub event",
-        verification: { scheme: "github", secret: "gh-secret" },
+        verification: { scheme: "github", secret: GH_SECRET },
         owner: "U2",
         createdBy: "U2",
         ownerScopeId: "personal:U2",
@@ -792,7 +793,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     assert.equal(webhook.ownerScopeId, "personal:U1");
     assert.equal(webhook.action, "triage the GitHub event");
     assert.equal(webhook.verification.scheme, "github");
-    assert.equal(webhook.verification.secret, "gh-secret");
+    assert.equal(webhook.verification.secret, GH_SECRET);
     assert.equal(webhook.destination.type, "slack");
     assert.equal(webhook.destination.target, "D-U1");
     assert.equal(url, `/v1/webhooks/incoming/${webhook.id}`);
@@ -805,7 +806,10 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     );
     const res = await post(
       "/v1/webhooks",
-      { action: "mirror the event to a file", verification: { scheme: "hmac-sha256", secret: "side-effect-secret" } },
+      {
+        action: "mirror the event to a file",
+        verification: { scheme: "hmac-sha256", secret: "side-effect-secret".repeat(2) },
+      },
       { "x-agent-capability": noDest },
     );
     assert.equal(res.status, 200);
@@ -819,7 +823,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
       "/v1/webhooks",
       {
         action: "post deploys to the channel",
-        verification: { scheme: "hmac-sha256", secret: "deploy-secret" },
+        verification: { scheme: "hmac-sha256", secret: "deploy-secret".repeat(3) },
         destinationKey: "k-root",
         destination: { type: "slack", target: "C", audienceScopeId: "personal:U1" },
       },
@@ -837,7 +841,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
       "/v1/webhooks",
       {
         action: "x",
-        verification: { scheme: "hmac-sha256", secret: "unknown-destination-secret" },
+        verification: { scheme: "hmac-sha256", secret: "unknown-destination-secret".repeat(2) },
         destinationKey: "k-not-in-set",
       },
       { "x-agent-capability": await capChannel("U1") },
@@ -849,7 +853,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
   it("lists only the caller's own webhooks under a capability, with secrets redacted", async () => {
     await post(
       "/v1/webhooks",
-      { action: "u2 hook", verification: { scheme: "hmac-sha256", secret: "s2" } },
+      { action: "u2 hook", verification: { scheme: "hmac-sha256", secret: "u2-hook-secret".repeat(3) } },
       { "x-agent-capability": await capFor("U2") },
     );
     const mine = (await (await get("/v1/webhooks", { "x-agent-capability": await capFor("U1") })).json()) as any;
@@ -865,7 +869,7 @@ describe("capability-token control plane (crons + webhooks + SOUL)", () => {
     const created = (await (
       await post(
         "/v1/webhooks",
-        { action: "u1 owned", verification: { scheme: "hmac-sha256", secret: "owned-secret" } },
+        { action: "u1 owned", verification: { scheme: "hmac-sha256", secret: "owned-secret".repeat(3) } },
         { "x-agent-capability": await capFor("U1") },
       )
     ).json()) as any;

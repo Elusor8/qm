@@ -1886,7 +1886,7 @@ export function createPiTools(ref: ToolContextRef, opts?: PiToolsOptions): ToolD
       'unless the event matches — cheap pre-gating, e.g. [{path:"action",in:["opened"]}]), and optional ' +
       "`destinationKey` (same delivery menu as crons). verification.scheme is one of github | slack | " +
       "stripe | hmac-sha256: for github/slack/stripe the USER gives you the signing secret from the " +
-      "sender's settings page; for hmac-sha256 generate a strong random secret yourself. A signing secret is always required.\n" +
+      "sender's settings page; for hmac-sha256 generate a strong random secret yourself. A signing secret is always required and must be at least 32 characters.\n" +
       "create returns the inbound `url` and `secret` ONCE. You CANNOT open the sender's settings page, so " +
       "relay BOTH to the user verbatim — the `url` is already the full public inbound URL (hand it over as-is) " +
       "and the `secret` — so they can point GitHub/Stripe/etc. at it. Until they do, it never fires.\n" +

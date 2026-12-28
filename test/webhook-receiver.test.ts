@@ -8,7 +8,7 @@ import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts"
 import { createIdentityService } from "../src/identity/identity-service.ts";
 import { scopeId, type TurnRequest, type TurnResult } from "../src/types.ts";
 
-const SECRET = "topsecret";
+const SECRET = "topsecret".repeat(4);
 const flush = () => new Promise((r) => setImmediate(r));
 
 type AssertNo413 = DeliverResult["status"] extends 202 | 200 | 401 | 404 ? true : never;
