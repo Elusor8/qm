@@ -632,13 +632,14 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
         );
         for (const row of held.rows) {
           const payload = JSON.parse(String(row.payload)) as Record<string, unknown>;
+          if (payload.securityTainted === undefined) continue;
           if (heldRequestId !== undefined && payload.heldRequestId !== heldRequestId) continue;
           delete payload.securityTainted;
           delete payload.heldRequestId;
           await client.query("UPDATE session_entries SET payload = $3 WHERE session_id = $1 AND seq = $2", [
             sessionId,
             row.seq,
-            jsonbSafeStringify(payload),
+            JSON.stringify(payload),
           ]);
         }
         return (await client.query("SELECT 1 FROM sessions WHERE id = $1", [sessionId])).rows.length === 1;
