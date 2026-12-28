@@ -41,7 +41,7 @@ export function createPayloadPartScreener(deps: Pick<OrchestratorDeps, "security
         if (verdict?.decision === "strict") return verdict;
         if (!verdict || verdict.unscreened) unscreened ??= verdict ?? unscreenedVerdict();
       }
-      if (unscreened && Date.now() - startedAt >= timeoutMs) break;
+      if (unscreened && Date.now() - startedAt >= timeoutMs / 2) break;
     }
     return unscreened ?? { decision: "auto" };
   };

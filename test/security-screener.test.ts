@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createPayloadPartScreener } from "../src/core/orchestrator/security-screen.ts";
 import { createSecurityScreenProxy, runShadowScreen } from "../src/security/security-screener.ts";
 
 test("the security screen proxy sends the neutral classifier contract and maps its scores", async () => {
@@ -367,4 +368,39 @@ test("the security screen proxy drops excess detached shadow work", async () => 
   await assert.rejects(screener.classify({ payload: "three", hook: "user_input" }), /shadow capacity reached/);
   release();
   await Promise.all([first, second]);
+});
+
+const TEN_PARTS = Array.from({ length: 10 }, (_, index) => `part ${index}`);
+
+test("every part is screened while the screener answers, however many batches that takes", async () => {
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  const screened: string[] = [];
+  const passed = await screenParts(TEN_PARTS, async (part) => {
+    screened.push(part);
+    return { decision: "auto" };
+  });
+  assert.deepEqual(passed, { decision: "auto" });
+  assert.deepEqual(screened, TEN_PARTS);
+
+  const flagged = await screenParts(TEN_PARTS, async (part) =>
+    part === "part 9" ? { decision: "strict", reason: "last part" } : { decision: "auto" },
+  );
+  assert.deepEqual(flagged, { decision: "strict", reason: "last part" });
+});
+
+test("a missed part ends the screening only once the screener has been slow", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  const run = async (elapsedMs: number) => {
+    const screened: string[] = [];
+    const verdict = await screenParts(TEN_PARTS, async (part) => {
+      screened.push(part);
+      if (screened.length === 1) t.mock.timers.setTime(Date.now() + elapsedMs);
+      return part === "part 0" ? undefined : { decision: "auto" };
+    });
+    assert.equal(verdict.unscreened, true);
+    return screened.length;
+  };
+  assert.equal(await run(99), 4, "a timer that fires a moment early still counts as a timeout");
+  assert.equal(await run(10), 10, "one quick failure does not leave the rest unread");
 });

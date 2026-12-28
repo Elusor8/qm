@@ -439,12 +439,11 @@ export function createPiTools(ref: ToolContextRef, opts?: PiToolsOptions): ToolD
     source: string,
     sourceScopeId?: ScopeId | null,
   ): Promise<T> => {
-    const content = capResultText(
-      ret.content
-        .filter((part) => part.type === "text")
-        .map((part) => part.text ?? "")
-        .join("\n"),
-    );
+    const fullText = ret.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text ?? "")
+      .join("\n");
+    const content = capResultText(fullText);
     if (!content.trim() || !ref.screenExternalContent) return recordResult(callId, summary, ret, false, sourceScopeId);
     const verdict = await ref.screenExternalContent({ content, tool, source });
     const screenedWhole =
@@ -457,7 +456,7 @@ export function createPiTools(ref: ToolContextRef, opts?: PiToolsOptions): ToolD
       const bannered: T = {
         ...ret,
         content: [
-          { type: "text", text: `${unscreenedNotice(`untrusted ${source}`)}\n${content}` },
+          { type: "text", text: `${unscreenedNotice(`untrusted ${source}`)}\n${fullText}` },
           ...ret.content.filter((part) => part.type !== "text"),
         ] as T["content"],
       };

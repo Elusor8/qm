@@ -217,10 +217,21 @@ test("Auto screens a long mid-turn coworker update in full instead of skipping i
 });
 
 test("Auto marks a long update unscreened when the screener misses only one part of it", async () => {
-  const built = freshApp();
+  let read = 0;
+  const built = freshApp({
+    provider: "example-screen",
+    shadow: false,
+    async classify({ payload }) {
+      if (payload.includes("unreadable part")) throw new Error("screen unavailable");
+      read += 1;
+      return { verdict: { decision: "auto" }, score: 0.1, threshold: 0.7 };
+    },
+  });
   const first = await built.app.turn(mention("@bot prepare the report", "C-part", "602.4"));
   const pad = "x".repeat(9_000);
-  await built.app.turn(overheard(`${pad}${pad} !security-screen-unavailable`, "C-part", "602.4"));
+  read = 0;
+  await built.app.turn(overheard(`${pad}${pad} unreadable part`, "C-part", "602.4"));
+  assert.ok(read > 1, "the other parts are still screened");
   const pending = await built.signals.takePending(first.runId!);
   assert.equal(pending.length, 1);
   assert.match(pending[0]!.text ?? "", /NOT security-screened/);
