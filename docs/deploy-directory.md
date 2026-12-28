@@ -56,7 +56,7 @@ The proxy endpoint receives one or more HTTPS `POST`s per bounded classification
 }
 ```
 
-`hook` is `user_input` or `tool_response`; metadata fields appear only when known. The chunk coordinates are also mirrored under the configured provider label so a direct provider endpoint can consume its own namespace without a built-in adapter. Inputs are capped at 16,000 characters and split into overlapping 1,600-character requests with at most two in flight per classification. All chunks share a request ID. A successful provider returns finite `score` and `threshold` numbers from zero through one plus an optional lowercase `primary_outcome` label:
+`hook` is `user_input` or `tool_response`; metadata fields appear only when known. The chunk coordinates are also mirrored under the configured provider label so a direct provider endpoint can consume its own namespace without a built-in adapter. Longer content, up to 200,000 characters, is screened as several classifications with up to four running at once, and anything over that is held or blocked instead of admitted unscreened. Each classification's input is capped at 16,000 characters and split into overlapping 1,600-character requests with at most two in flight per classification. All of a classification's chunks share a request ID. A successful provider returns finite `score` and `threshold` numbers from zero through one plus an optional lowercase `primary_outcome` label:
 
 ```json
 {

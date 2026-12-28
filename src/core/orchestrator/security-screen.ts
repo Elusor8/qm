@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { ScopeId } from "../../types.ts";
 import type { TurnOrigin } from "../turn-origin.ts";
 import { runShadowScreen, type SecurityScreenHook } from "../../security/security-screener.ts";
-import { UNSCREENED_REASON, type SecurityScreenVerdict } from "../../security/security-posture.ts";
+import {
+  MAX_SCREENED_CONTENT_CHARS,
+  UNSCREENED_REASON,
+  type SecurityScreenVerdict,
+} from "../../security/security-posture.ts";
 import { estimateCostUsd } from "../../ratelimit/budget.ts";
 import type { HarnessLlmRequestRecord } from "../../harness/harness.ts";
 import { swallowAs } from "../../util/errors.ts";
@@ -16,6 +20,27 @@ const unscreenedVerdict = (): SecurityScreenVerdict => ({
   unscreened: true,
   reason: UNSCREENED_REASON,
 });
+
+export const oversizeVerdict = (): SecurityScreenVerdict => ({
+  decision: "strict",
+  reason: `too long for the security screen to read, over ${MAX_SCREENED_CONTENT_CHARS} characters`,
+});
+
+const SCREEN_BATCH = 4;
+
+export async function screenPayloadParts(
+  payloads: readonly string[],
+  classify: (payload: string) => Promise<SecurityScreenVerdict | undefined>,
+): Promise<SecurityScreenVerdict> {
+  let unscreened: SecurityScreenVerdict | undefined;
+  for (let start = 0; start < payloads.length; start += SCREEN_BATCH) {
+    for (const verdict of await Promise.all(payloads.slice(start, start + SCREEN_BATCH).map(classify))) {
+      if (verdict?.decision === "strict") return verdict;
+      if (!verdict || verdict.unscreened) unscreened ??= verdict ?? unscreenedVerdict();
+    }
+  }
+  return unscreened ?? { decision: "auto" };
+}
 
 export type SecurityClassifier = (
   payload: string,
