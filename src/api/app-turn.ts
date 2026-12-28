@@ -294,7 +294,7 @@ export function createTurnMethods(
       if (blocked) {
         const pendingList = blocked.pendingApprovals ?? [];
         const matches = (id?: string): boolean => !!id && pendingList.some((p) => p.requestId === id);
-        if (!matches(req.approval?.requestId)) return blocked;
+        if (!matches(req.approval?.requestId)) return { ...blocked, held: true };
       }
 
       let dedupKey: string | undefined;

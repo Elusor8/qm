@@ -530,6 +530,7 @@ export interface CommandApprovalGrant {
 
 export interface TurnResult {
   status: "ok" | "refused" | "failed" | "pending_approval" | "queued" | "silent" | "react";
+  held?: true;
   sessionId?: string;
   reply?: string;
   reactions?: string[];

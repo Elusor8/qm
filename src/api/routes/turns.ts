@@ -45,6 +45,13 @@ async function postTurn(ctx: ApiCtx): Promise<void> {
   const origin = resolvedOrigin.origin;
   const result = await app.turn({ ...safeBody, ...(origin ? { origin } : {}), async: wantAsync });
   if (result.status === "queued") return sendJson(res, 202, result);
+  if (result.held && wantAsync && origin?.kind === "automation") {
+    return sendJson(res, 409, {
+      ...result,
+      error: "approval_pending",
+      message: "This conversation is waiting for an approval, so no new turn was started.",
+    });
+  }
   const status = result.status === "refused" ? 403 : 200;
   return sendJson(res, status, result);
 }
