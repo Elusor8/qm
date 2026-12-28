@@ -53,6 +53,30 @@ test("pg session store: fork provenance survives a store restart", { skip }, asy
   assert.equal(loaded?.forkBoundarySeq, 4);
 });
 
+test("pg session store: releasing one held request leaves the others held", { skip }, async () => {
+  const store = createPostgresSessionStore(URL!);
+  const session = await store.getOrCreateByThread("held-inputs", "dm", scopeId("personal", "U1"));
+  const lease = (await store.acquireLease(session.id, "turn")).lease!;
+  for (const payload of [
+    { text: "denied", securityTainted: true, heldRequestId: "request-1" },
+    { text: "approved", securityTainted: true, heldRequestId: "request-2" },
+    { text: "held before requests were recorded", securityTainted: true },
+  ])
+    await store.append(lease, { type: "user", payload, scopeLabel: session.scopeId });
+  const held = async () =>
+    (await store.getEntries(session.id)).flatMap((entry) => {
+      const payload = entry.payload as { text: string; securityTainted?: boolean };
+      return payload.securityTainted ? [payload.text] : [];
+    });
+
+  assert.equal(await store.clearSecurityTaint(session.id, "request-2"), true);
+  assert.deepEqual(await held(), ["denied", "held before requests were recorded"]);
+  assert.deepEqual((await store.getEntries(session.id))[1]!.payload, { text: "approved" });
+  assert.equal(await store.clearSecurityTaint(session.id), true);
+  assert.deepEqual(await held(), []);
+  assert.equal(await store.clearSecurityTaint("missing"), false);
+});
+
 test("pg session store: one-per-thread, TTL/fenced lease, monotonic log, visibility window", { skip }, async () => {
   const s = createPostgresSessionStore(URL!, { leaseTtlMs: 50 });
   const scope = scopeId("personal", "U1");

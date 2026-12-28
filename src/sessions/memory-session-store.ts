@@ -256,13 +256,15 @@ export function createMemorySessionStore(opts: StoreOptions = {}): SessionStore 
       );
     },
 
-    async clearSecurityTaint(sessionId) {
+    async clearSecurityTaint(sessionId, heldRequestId) {
       const log = entries.get(sessionId);
       if (!log) return false;
       for (const entry of log) {
         if (!entry.payload || typeof entry.payload !== "object") continue;
         const payload = { ...(entry.payload as Record<string, unknown>) };
+        if (heldRequestId !== undefined && payload.heldRequestId !== heldRequestId) continue;
         delete payload.securityTainted;
+        delete payload.heldRequestId;
         entry.payload = payload;
       }
       return true;

@@ -720,10 +720,11 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           await withManagedRosterVersion(async () => {
             await reconcileSessionParticipants(session.id);
             await Promise.all(pendingScreenRequests.splice(0).map((rec) => recordScreenRequest(rec)));
+            const requestId = inputApprovalId(session.id, replayableRequest(input));
             for (const overheard of screenedOverheard) {
               const imported = await deps.sessions.append(lease, {
                 type: "user",
-                payload: { ...overheard, securityTainted: true },
+                payload: { ...overheard, securityTainted: true, heldRequestId: requestId },
                 scopeLabel: scopeId,
               });
               await deps.sessions
@@ -743,6 +744,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
             const taintedPayload: Record<string, unknown> = {
               text: input.text,
               securityTainted: true,
+              heldRequestId: requestId,
               hidden: true,
               ...((input.attachments ?? []).some((attachment) => attachment.sourceId)
                 ? {
@@ -756,7 +758,6 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
             };
             await deps.sessions.append(lease, { type: "user", payload: taintedPayload, scopeLabel: scopeId });
             const command = "security-screen";
-            const requestId = inputApprovalId(session.id, replayableRequest(input));
             const grantModesField =
               resolution.approvalGrantModes.session && resolution.approvalGrantModes.always
                 ? {}
@@ -1475,7 +1476,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
             await pending.delete(input.approval.requestId);
             if (p.kind === "input") {
               await deps.sessions
-                .clearSecurityTaint(session.id)
+                .clearSecurityTaint(session.id, input.approval.requestId)
                 .catch(swallowAs("clearSecurityTaint on input approval", false));
             }
             const useKey = p.approvalKey ?? p.command;

@@ -623,11 +623,12 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
       );
     },
 
-    async clearSecurityTaint(sessionId) {
+    async clearSecurityTaint(sessionId, heldRequestId) {
       const updated = await q(
-        "UPDATE session_entries SET payload = (payload::jsonb - 'securityTainted')::text " +
-          "WHERE session_id = $1 AND payload LIKE '%\"securityTainted\"%' RETURNING 1",
-        [sessionId],
+        "UPDATE session_entries SET payload = (payload::jsonb - 'securityTainted' - 'heldRequestId')::text " +
+          "WHERE session_id = $1 AND payload LIKE '%\"securityTainted\"%' " +
+          "AND ($2::text IS NULL OR payload::jsonb->>'heldRequestId' = $2) RETURNING 1",
+        [sessionId, heldRequestId ?? null],
       );
       if (updated.length > 0) return true;
       return (await q("SELECT 1 FROM sessions WHERE id = $1", [sessionId])).length === 1;

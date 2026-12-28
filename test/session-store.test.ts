@@ -16,6 +16,30 @@ test("sessionOrigin classifies trigger threads by prefix", () => {
   assert.equal(sessionOrigin(undefined), "conversation");
 });
 
+test("releasing one held request leaves the others held", async () => {
+  const store = createMemorySessionStore();
+  const session = await store.getOrCreateByThread("held-inputs", "dm", scopeId("personal", "U1"));
+  const lease = (await store.acquireLease(session.id, "turn")).lease!;
+  for (const payload of [
+    { text: "denied", securityTainted: true, heldRequestId: "request-1" },
+    { text: "approved", securityTainted: true, heldRequestId: "request-2" },
+    { text: "held before requests were recorded", securityTainted: true },
+  ])
+    await store.append(lease, { type: "user", payload, scopeLabel: session.scopeId });
+  const held = async () =>
+    (await store.getEntries(session.id)).flatMap((entry) => {
+      const payload = entry.payload as { text: string; securityTainted?: boolean };
+      return payload.securityTainted ? [payload.text] : [];
+    });
+
+  assert.equal(await store.clearSecurityTaint(session.id, "request-2"), true);
+  assert.deepEqual(await held(), ["denied", "held before requests were recorded"]);
+  assert.deepEqual((await store.getEntries(session.id))[1]!.payload, { text: "approved" });
+  assert.equal(await store.clearSecurityTaint(session.id), true);
+  assert.deepEqual(await held(), []);
+  assert.equal(await store.clearSecurityTaint("missing"), false);
+});
+
 test("attributedTurns applies each window's [validFrom,validTo) and excludes overheard", async () => {
   const nowRef = { v: 10_000_000_000 };
   const store = createMemorySessionStore({ now: () => nowRef.v });

@@ -489,7 +489,7 @@ export interface SessionStore {
   applyProjection(lease: Lease, input: ProjectionApplication): Promise<ProjectionApplicationResult>;
   getEntries(sessionId: string, opts?: GetEntriesOptions): Promise<SessionEntry[]>;
   hasProjectionMarker(sessionId: string, ts: string): Promise<boolean>;
-  clearSecurityTaint(sessionId: string): Promise<boolean>;
+  clearSecurityTaint(sessionId: string, heldRequestId?: string): Promise<boolean>;
 
   appendTape(lease: Lease, rec: NewTapeRecord): Promise<TapeRecord>;
   getTape(sessionId: string, opts?: GetTapeOptions): Promise<TapeRecord[]>;
