@@ -4,6 +4,7 @@ import { CONFIG_DEFAULTS, type Config } from "../config.ts";
 import type { CronFireLogEntry, EntryType, ScopeId } from "../types.ts";
 import type { ToolContext, PublishInput, PublishAudienceDescriptor, ShareDirective } from "../tools/primitives.ts";
 import type { GapWork } from "../sessions/session-store.ts";
+import type { HarnessTurnInput } from "./harness.ts";
 import { NeedsApproval, CommandDenied } from "../tools/primitives.ts";
 import { classifyScopeLabel } from "../classify/scope-classifier.ts";
 import type { McpToolDescriptor } from "../mcp/mcp-tool-service.ts";
@@ -85,6 +86,24 @@ export interface ToolContextRef {
   }) => Promise<SecurityScreenVerdict | undefined>;
   toolApprovalGate?: (tool: string) => boolean;
 }
+
+export function turnToolContext(turn: HarnessTurnInput): ToolContextRef {
+  return {
+    current: turn.tools,
+    pendingApprovals: [],
+    pausedOnApproval: false,
+    silentRequested: false,
+    pollFire: Boolean(turn.pollFire),
+    emit: turn.emit,
+    scopeLabel: turn.scopeLabel,
+    orgScopeId: turn.orgScopeId,
+    screenToolResult: turn.screenToolResult,
+    screenExternalContent: turn.screenExternalContent,
+    toolApprovalGate: turn.toolApprovalGate,
+  };
+}
+
+const QUARANTINED_TOOL_OUTPUT = "[tool output quarantined by Auto security posture]";
 
 function text(s: string) {
   return { content: [{ type: "text" as const, text: s }], details: {} };
@@ -399,7 +418,7 @@ export function createPiTools(ref: ToolContextRef, opts?: PiToolsOptions): ToolD
         )
         .catch(() => "unscreened" as const);
       if (screen === false) {
-        result = "[tool output quarantined by Auto security posture]";
+        result = QUARANTINED_TOOL_OUTPUT;
         (ret as { content: Array<{ type: string; text?: string }>; details?: unknown }).content = [
           { type: "text", text: result },
         ];
@@ -3015,7 +3034,29 @@ export function createPiTools(ref: ToolContextRef, opts?: PiToolsOptions): ToolD
   const active = opts?.readOnly
     ? tools.filter((t) => READ_ONLY_TOOL_NAMES.has(t.name) || mcpNames.has(t.name) || deliveryNames.has(t.name))
     : tools;
-  return active.map((t) => withToolBodyTiming(withToolApprovalGate(t, ref, { recordCall, recordResult }), ref));
+  return active.map((t) =>
+    withToolBodyTiming(withToolApprovalGate(withScreenedErrors(t, ref), ref, { recordCall, recordResult }), ref),
+  );
+}
+
+function withScreenedErrors(tool: ToolDefinition, ref: ToolContextRef): ToolDefinition {
+  const inner = tool.execute.bind(tool);
+  return {
+    ...tool,
+    async execute(callId: string, params: unknown) {
+      let failure: unknown;
+      try {
+        return await (inner as (callId: string, params: unknown) => unknown)(callId, params);
+      } catch (error) {
+        failure = error;
+      }
+      if (!ref.screenToolResult || ref.abortSignal?.aborted) throw failure;
+      const message = errMessage(failure);
+      const screen = await ref.screenToolResult(tool.name, message, false).catch(() => "unscreened" as const);
+      if (screen === true) throw failure;
+      throw new Error(screen === false ? QUARANTINED_TOOL_OUTPUT : `${unscreenedNotice("tool output")}\n${message}`);
+    },
+  } as ToolDefinition;
 }
 
 const TOOL_APPROVAL_EXEMPT = new Set(["finish_silently", "stay_silent"]);

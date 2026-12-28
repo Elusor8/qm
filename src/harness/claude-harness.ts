@@ -39,7 +39,13 @@ import {
   parseDetectVerdict,
   renderDetectPrompt,
 } from "./pi-harness.ts";
-import { coreToolOptions, createPiTools, type PiToolsOptions, type ToolContextRef } from "./pi-tools.ts";
+import {
+  coreToolOptions,
+  createPiTools,
+  turnToolContext,
+  type PiToolsOptions,
+  type ToolContextRef,
+} from "./pi-tools.ts";
 import type { McpToolDescriptor } from "../mcp/mcp-tool-service.ts";
 import { reconstructMessagesFromHistory, seedPriorTurns, type PiReplayMessage } from "./replay.ts";
 
@@ -79,21 +85,6 @@ export function claudeHarnessConfigOptions(config: Config): ClaudeHarnessOptions
     env: config.claudeProcessEnv,
     ...coreToolOptions(config),
     turnWallClockMs: config.turnWallClockMs,
-  };
-}
-
-export function claudeToolContext(turn: HarnessTurnInput): ToolContextRef {
-  return {
-    current: turn.tools,
-    pendingApprovals: [],
-    pausedOnApproval: false,
-    silentRequested: false,
-    pollFire: Boolean(turn.pollFire),
-    emit: turn.emit,
-    scopeLabel: turn.scopeLabel,
-    orgScopeId: turn.orgScopeId,
-    screenExternalContent: turn.screenExternalContent,
-    toolApprovalGate: turn.toolApprovalGate,
   };
 }
 
@@ -352,7 +343,7 @@ export function createClaudeHarness(opts: ClaudeHarnessOptions = {}): Harness {
     const jail = mkdtempSync(join(tmpdir(), "qm-claude-"));
     const processIdentity = claudeProcessIdentity();
     if (processIdentity) chownSync(jail, processIdentity.uid, processIdentity.gid);
-    const ref = claudeToolContext(turn);
+    const ref = turnToolContext(turn);
     const controller = new AbortController();
     ref.abortSignal = controller.signal;
     const bridged = toolsEnabled ? asTools(ref, toolOptions(opts, turn)) : [];

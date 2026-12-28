@@ -138,6 +138,7 @@ export class CodexAppServer {
   private stderr = "";
   private closed = false;
   private closeError: Error | null = null;
+  private failure: Error | null = null;
   private readonly processClosed: Promise<void>;
 
   constructor(options: CodexAppServerOptions) {
@@ -153,12 +154,7 @@ export class CodexAppServer {
     });
     const lines = createInterface({ input: this.process.stdout! });
     lines.on("line", (line) => {
-      this.eventTail = this.eventTail
-        .then(() => this.receive(line))
-        .catch((error) => {
-          this.failAll(error instanceof Error ? error : new Error(String(error)));
-          this.process.kill("SIGTERM");
-        });
+      this.eventTail = this.eventTail.then(() => this.receive(line)).catch((error) => this.abandon(error));
     });
     this.process.stderr?.on("data", (chunk: Buffer) => {
       this.stderr = `${this.stderr}${chunk.toString()}`.slice(-16_384);
@@ -181,7 +177,7 @@ export class CodexAppServer {
   }
 
   error(): Error | null {
-    return this.closeError;
+    return this.failure ?? this.closeError;
   }
 
   async initialize(): Promise<void> {
@@ -220,8 +216,7 @@ export class CodexAppServer {
       const onAbort = () => {
         if (!this.pending.delete(id)) return;
         if (this.cancelledRequestIds.size >= MAX_CANCELLED_REQUEST_IDS) {
-          this.failAll(new CodexRpcError("Codex app-server exceeded its cancelled request limit"));
-          this.process.kill("SIGTERM");
+          this.abandon(new CodexRpcError("Codex app-server exceeded its cancelled request limit"));
         } else {
           this.cancelledRequestIds.add(id);
         }
@@ -297,12 +292,22 @@ export class CodexAppServer {
       await this.options.onNotification(message.method, message.params);
       return;
     }
+    void this.answer(message.id, message.method, message.params).catch((error) => this.abandon(error));
+  }
+
+  private async answer(id: JsonRpcId, method: string, params: unknown): Promise<void> {
     try {
-      const result = await this.options.onRequest(message.method, message.params);
-      await this.send({ id: message.id, result });
+      const result = await this.options.onRequest(method, params);
+      await this.send({ id, result });
     } catch (error) {
-      await this.send({ id: message.id, error: { code: -32000, message: errMessage(error) } });
+      await this.send({ id, error: { code: -32000, message: errMessage(error) } });
     }
+  }
+
+  private abandon(error: unknown): void {
+    this.failure ??= error instanceof Error ? error : new Error(String(error));
+    this.failAll(this.failure);
+    this.process.kill("SIGTERM");
   }
 
   private send(message: JsonRpcMessage): Promise<void> {

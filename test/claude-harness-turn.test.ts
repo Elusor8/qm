@@ -4,16 +4,36 @@ import { createMemoryRunSignalStore } from "../src/runs/run-signal-store.ts";
 import type { HarnessLlmRequestRecord, HarnessTurnInput } from "../src/harness/harness.ts";
 import type { NewEntry } from "../src/sessions/session-store.ts";
 import type { ScopeId, SessionEntry } from "../src/types.ts";
+import { assertFlaggedReadHeldBack, flaggedRead } from "./support/flagged-read.ts";
 
 type FakeSdkMessage = Record<string, unknown>;
-type Script = (prompts: AsyncIterable<{ message: { content: unknown } }>) => AsyncGenerator<FakeSdkMessage>;
+type CallTool = (name: string, args: unknown) => Promise<string>;
+type Script = (
+  prompts: AsyncIterable<{ message: { content: unknown } }>,
+  callTool: CallTool,
+) => AsyncGenerator<FakeSdkMessage>;
+type BridgedServer = {
+  tools: Array<{
+    name: string;
+    handler: (args: unknown, extra: unknown) => Promise<{ content: Array<{ text: string }> }>;
+  }>;
+};
 
 let currentScript: Script = async function* () {};
 
 mock.module("@anthropic-ai/claude-agent-sdk", {
   namedExports: {
-    query: ({ prompt }: { prompt: AsyncIterable<{ message: { content: unknown } }> }) => {
-      const generator = currentScript(prompt);
+    query: ({
+      prompt,
+      options,
+    }: {
+      prompt: AsyncIterable<{ message: { content: unknown } }>;
+      options: { mcpServers: { qm: BridgedServer } };
+    }) => {
+      const generator = currentScript(prompt, async (name, args) => {
+        const bridged = options.mcpServers.qm.tools.find((candidate) => candidate.name === name)!;
+        return (await bridged.handler(args, {})).content[0]!.text;
+      });
       return {
         async initializationResult() {
           return {};
@@ -304,4 +324,17 @@ test("the claude harness offers compaction and detection so a utility role canno
     recordModelCall: () => {},
   });
   assert.equal(verdict.respond, true);
+});
+
+test("Claude never receives tool output the security screen flags", async () => {
+  currentScript = async function* (prompts, callTool) {
+    await prompts[Symbol.asyncIterator]().next();
+    const flagged = await callTool("read", { path: "flagged.txt" });
+    const ordinary = await callTool("read", { path: "notes.txt" });
+    yield assistantMessage("msg_A", `${flagged} / ${ordinary}`, { input_tokens: 1, output_tokens: 1 });
+    yield resultMessage(`${flagged} / ${ordinary}`);
+  };
+  const { turn, entries } = harnessTurn({ readOnly: false, ...flaggedRead() });
+  const result = await createClaudeHarness({}).turns.runTurn(turn);
+  assertFlaggedReadHeldBack(result.reply, entries);
 });
