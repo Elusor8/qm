@@ -578,6 +578,66 @@ else console.log("ok");`,
   }
 });
 
+test("fly live check accepts an idle app only where its config lets it scale to zero", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-fly-live-idle-"));
+  const config: QmConfig = {
+    contract: 1,
+    orgId: "acme",
+    publicUrl: "https://qm.example.test",
+    target: "fly",
+    region: "sjc",
+    flyOrg: "personal",
+    services: ["core", "web-ui", "portal"],
+    plugins: [],
+    skills: [],
+    env: {},
+    imageOverrides: {},
+  };
+  const envs = Object.fromEntries(
+    (["core", "web-ui", "portal"] as const).map((service) => [
+      service,
+      generatedEnv(derivedTomlFor(config, service, repoRoot)),
+    ]),
+  );
+  const check = async (stopped: string, envOverride: Record<string, unknown> = {}): Promise<string[]> => {
+    const fake = fakeFly(
+      dir,
+      `
+if (a.startsWith("apps list")) console.log(JSON.stringify(["core", "web-ui", "portal"].map((service) => ({ Name: "acme-" + service }))));
+else if (a.startsWith("status")) {
+  const service = process.argv[process.argv.indexOf("-a") + 1].slice("acme-".length);
+  const state = service === ${JSON.stringify(stopped)} ? "stopped" : "started";
+  console.log(JSON.stringify({ Machines: [{ id: "machine-" + service, state, region: "sjc", config: { image: "registry.fly.io/app@sha256:abc", env: ${JSON.stringify({ ...envs, ...envOverride })}[service] } }] }));
+}
+else if (a.startsWith("checks list")) {
+  const service = process.argv[process.argv.indexOf("-a") + 1].slice("acme-".length);
+  console.log(JSON.stringify({ ["machine-" + service]: [{ status: service === ${JSON.stringify(stopped)} ? "critical" : "passing" }] }));
+}
+else console.log("ok");`,
+    );
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...args: unknown[]): void => void lines.push(args.join(" "));
+    try {
+      await flyCheckLive(config, dir, { fetchImpl: async () => new Response("ok") });
+      return lines;
+    } finally {
+      console.log = log;
+      fake.restore();
+    }
+  };
+  try {
+    for (const service of ["web-ui", "portal"]) {
+      const lines = await check(service);
+      assert.ok(lines.some((line) => line.includes(`acme-${service}:`) && line.includes("health not checked")));
+    }
+    await assert.rejects(() => check("core"), /acme-core: machine state is stopped instead of started/);
+    await assert.rejects(() => check("portal", { portal: {} }), /acme-portal: .*lack deployment identity/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("fly live readiness rejects the wrong organization identity, region, and rendered env", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-fly-live-identity-"));
   const config: QmConfig = {

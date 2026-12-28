@@ -1567,7 +1567,23 @@ export async function flyCheckLive(
       failures.push(`${app}: no deployed machine`);
       continue;
     }
-    const notStarted = machines.filter((machine) => machine.state !== "started");
+    const plugin = plugins.get(workload);
+    const toml = firstParty.has(workload)
+      ? deriveToml(ctx, workload as ServiceName)
+      : pluginTomlContent(
+          ctx.appPrefix,
+          ctx.flyOrg,
+          ctx.orgId,
+          config.publicUrl,
+          config.services.includes("portal"),
+          ctx.region,
+          plugin!,
+          brandEnvOf(config),
+        );
+    // An app that may scale to zero is stopped while idle; the next request starts it.
+    const scalesToZero = /^\s*min_machines_running\s*=\s*0\s*$/m.test(toml);
+    const asleep = machines.filter((machine) => scalesToZero && machine.state === "stopped");
+    const notStarted = machines.filter((machine) => machine.state !== "started" && !asleep.includes(machine));
     if (notStarted.length) {
       failures.push(
         `${app}: machine state is ${notStarted.map((machine) => machine.state ?? "unknown").join(", ")} instead of started`,
@@ -1620,21 +1636,7 @@ export async function flyCheckLive(
       );
       continue;
     }
-    const plugin = plugins.get(workload);
-    const expectedEnv = generatedTomlEnv(
-      firstParty.has(workload)
-        ? deriveToml(ctx, workload as ServiceName)
-        : pluginTomlContent(
-            ctx.appPrefix,
-            ctx.flyOrg,
-            ctx.orgId,
-            config.publicUrl,
-            config.services.includes("portal"),
-            ctx.region,
-            plugin!,
-            brandEnvOf(config),
-          ),
-    );
+    const expectedEnv = generatedTomlEnv(toml);
     const envDrift = machines.flatMap((machine, index) =>
       Object.entries(expectedEnv).flatMap(([name, value]) =>
         machine.config?.env?.[name] === value ? [] : [`machine ${index + 1} env ${name}`],
@@ -1645,14 +1647,19 @@ export async function flyCheckLive(
       continue;
     }
     if (workload === "core") coreMachineId = machines[0]?.id ?? machines[0]?.ID ?? "";
+    if (asleep.length === machines.length) {
+      if (report) step(`${app}: identity/config-matched, asleep while idle (health not checked)`);
+      continue;
+    }
     try {
       const rawChecks = JSON.parse(fly(["checks", "list", "-a", app, "--json"])) as unknown;
       if (!rawChecks || typeof rawChecks !== "object" || Array.isArray(rawChecks)) {
         failures.push(`${app}: health checks returned invalid JSON`);
         continue;
       }
-      const checks = Object.values(rawChecks as Record<string, unknown>)
-        .flatMap((value) => (Array.isArray(value) ? value : []))
+      const asleepIds = new Set(asleep.map((machine) => machine.id ?? machine.ID));
+      const checks = Object.entries(rawChecks as Record<string, unknown>)
+        .flatMap(([machineId, value]) => (Array.isArray(value) && !asleepIds.has(machineId) ? value : []))
         .filter((value): value is Record<string, unknown> => !!value && typeof value === "object");
       if (!checks.length) {
         failures.push(`${app}: no health checks reported`);
@@ -1671,7 +1678,7 @@ export async function flyCheckLive(
     }
     if (report)
       step(
-        `${app}: ${machines.length} started, identity/config-matched, healthy machine${machines.length === 1 ? "" : "s"}`,
+        `${app}: ${machines.length - asleep.length} started, identity/config-matched, healthy machine${machines.length - asleep.length === 1 ? "" : "s"}`,
       );
   }
 
