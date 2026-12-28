@@ -76,6 +76,16 @@ test("Postgres reader atomically versions checkpoint, outbox and bounded skip ev
   assert.equal(await store.held(key, "subscription-0"), false);
 });
 
+test("Postgres reader reset clears the stored cursor and bumps the version", { skip }, async () => {
+  const resetAudience = { ...audience, externalPrincipalRef: "reset-reader" };
+  const store = createPostgresProjectionReaderStore(URL!);
+  await store.acceptPage({ audience: resetAudience, expectedVersion: 0, jobs: [], skips: [], afterCursor: "refused" });
+  assert.equal(await store.reset(resetAudience, 1, "E_BAD_CURSOR", "cursor is invalid"), true);
+  assert.equal(await store.reset(resetAudience, 1, "E_BAD_CURSOR", "cursor is invalid"), false);
+  const checkpoint = await store.get(resetAudience);
+  assert.deepEqual([checkpoint.afterCursor, checkpoint.version, checkpoint.recoveryCode], [null, 2, "E_BAD_CURSOR"]);
+});
+
 test("Postgres concurrent reader versions cannot regress accepted progress", { skip }, async () => {
   const concurrentAudience = { ...audience, externalPrincipalRef: "concurrent-reader" };
   const first = createPostgresProjectionReaderStore(URL!);

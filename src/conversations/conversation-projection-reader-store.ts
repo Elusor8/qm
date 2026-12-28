@@ -211,6 +211,7 @@ export function createMemoryProjectionReaderStore(): ProjectionReaderStore {
       if (current.version !== expectedVersion) return false;
       checkpoints.set(key, {
         ...current,
+        afterCursor: null,
         version: current.version + 1,
         updatedAt: Date.now(),
         recoveryCode: code,
@@ -527,7 +528,7 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
     async reset(audience, expectedVersion, code, detail) {
       const key = projectionReaderAudienceKey(audience);
       const updated = await pg.query(
-        `UPDATE agent_conversation_projection_readers SET version=version+1,updated_at=$3,
+        `UPDATE agent_conversation_projection_readers SET after_cursor=NULL,version=version+1,updated_at=$3,
           recovery_code=$4,recovery_detail=$5 WHERE audience_key=$1 AND version=$2`,
         [key, expectedVersion, Date.now(), code, detail],
       );

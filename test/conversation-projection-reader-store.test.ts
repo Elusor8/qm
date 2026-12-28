@@ -78,7 +78,7 @@ test("reader recovery reset is audience scoped and leaves accepted outbox work a
   await store.acceptPage({ audience, expectedVersion: 0, jobs: [job(1)], skips: [], afterCursor: "cursor-1" });
   assert.equal(await store.reset(audience, 1, "E_STALE_CURSOR", "retained history changed"), true);
   const checkpoint = await store.get(audience);
-  assert.equal(checkpoint.afterCursor, "cursor-1");
+  assert.equal(checkpoint.afterCursor, null);
   assert.equal(checkpoint.recoveryCode, "E_STALE_CURSOR");
   assert.equal((await store.pending(10, Date.now())).length, 1);
   assert.equal((await store.get({ ...audience, externalPrincipalRef: "mallory" })).version, 0);

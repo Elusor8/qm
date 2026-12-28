@@ -86,6 +86,7 @@ export interface AgentConversationProjectionService {
     retention: { contentMs: number; sweepMs: number; unresolvedEvidenceLimit: number };
   }>;
   releaseGap(audience: ProjectionReaderAudience, msgId: string, reason: string): Promise<boolean>;
+  resetReader(audience: ProjectionReaderAudience, reason: string): Promise<boolean>;
   start(): void;
   stop(): Promise<void>;
 }
@@ -328,17 +329,13 @@ export function createAgentConversationProjectionService(
     return link;
   }
 
-  async function readAudience(
-    server: McpServer,
-    candidates: ProjectionPendingBinding[],
-    recoveryAfter?: string | null,
-  ): Promise<void> {
+  async function readAudience(server: McpServer, candidates: ProjectionPendingBinding[]): Promise<void> {
     const audience = audienceFor(server);
     const context = candidates[0];
     if (!audience || !context || !server.zipviz) return;
+    let restarted = false;
     for (let pages = 0; pages < MAX_PAGES_PER_SWEEP && !stopping; pages += 1) {
       const checkpoint = await readers.get(audience);
-      const readAfter = recoveryAfter === undefined ? checkpoint.afterCursor : recoveryAfter;
       let result: ProjectionEventsPage;
       try {
         result = page(
@@ -347,7 +344,7 @@ export function createAgentConversationProjectionService(
             {
               mailbox: audience.mailbox,
               limit: PAGE_SIZE,
-              ...(readAfter ? { after_cursor: readAfter } : {}),
+              ...(checkpoint.afterCursor ? { after_cursor: checkpoint.afterCursor } : {}),
             },
             {
               principalId: server.zipviz.actorPrincipalId,
@@ -361,12 +358,10 @@ export function createAgentConversationProjectionService(
         );
       } catch (error) {
         const code = String((error as { code?: unknown }).code ?? "");
-        if (code === "E_STALE_CURSOR" || code === "E_BAD_CURSOR") {
-          await readers.reset(audience, checkpoint.version, code, errMessage(error));
-          if (recoveryAfter === undefined) await readAudience(server, candidates, null);
-          return;
-        }
-        throw error;
+        if (restarted || !checkpoint.afterCursor || !["E_STALE_CURSOR", "E_BAD_CURSOR"].includes(code)) throw error;
+        await readers.reset(audience, checkpoint.version, code, errMessage(error));
+        restarted = true;
+        continue;
       }
       const jobs: ProjectionOutboxJob[] = [];
       const quarantined: ProjectionSkipMarker[] = [];
@@ -435,7 +430,6 @@ export function createAgentConversationProjectionService(
         skips,
         afterCursor,
       });
-      recoveryAfter = undefined;
       if (!accepted || !result.has_more) return;
     }
   }
@@ -561,6 +555,13 @@ export function createAgentConversationProjectionService(
     hintSuccess,
     sweep,
     releaseGap: (audience, msgId, reason) => readers.releaseGap(audience, msgId, reason),
+    async resetReader(audience, reason) {
+      for (;;) {
+        const { version } = await readers.get(audience);
+        if (version === 0) return false;
+        if (await readers.reset(audience, version, "OPERATOR_RESET", reason)) return true;
+      }
+    },
     async diagnostics() {
       const checkpoints = await Promise.all(
         (await deps.mcpServers.list()).map(async (server) => {

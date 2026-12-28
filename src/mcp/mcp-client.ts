@@ -103,6 +103,26 @@ export function mcpResultText(result: McpToolResult): string {
     .trim();
 }
 
+export class McpCallError extends Error {
+  readonly code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = "McpCallError";
+    if (code) this.code = code;
+  }
+}
+
+function errorCode(result: McpToolResult): string | undefined {
+  const texts = Array.isArray(result.content) ? result.content.map((c) => safeJson(String(c?.text ?? ""))) : [];
+  return [result.structuredContent, ...texts]
+    .map((value) => (value as { code?: unknown } | null | undefined)?.code)
+    .find((code): code is string => typeof code === "string" && /^[\w.:-]{1,64}$/.test(code));
+}
+
+function toolError(name: string, result: McpToolResult): McpCallError {
+  return new McpCallError(`mcp tool ${name} error: ${mcpResultText(result) || "(no detail)"}`, errorCode(result));
+}
+
 interface McpRemoteTool {
   name: string;
   description: string;
@@ -218,7 +238,7 @@ export function createMcpClient(opts: {
         runtimeHeaders = zipvizRuntimeContextHeaders({ signing: opts.zipviz, context, nowMs: now() });
       }
       const result = (await rpc("tools/call", { name, arguments: args }, runtimeHeaders)) as McpToolResult;
-      if (result.isError) throw new Error(`mcp tool ${name} error: ${mcpResultText(result) || "(no detail)"}`);
+      if (result.isError) throw toolError(name, result);
       return result;
     },
   };

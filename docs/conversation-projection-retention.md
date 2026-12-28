@@ -8,6 +8,8 @@ Pending open and adopt bindings older than 14 days are removed. A retained unbou
 
 Gap evidence is limited to the latest 100 markers per reader audience. Unresolved delivery holds are stored separately and are not removed when that evidence log is compacted. A hold is released only by authoritative replay of the same message or an audited administrator decision through `POST /v1/admin/conversation-projections/release` with the full audience key, message id, and reason.
 
+A reader whose cursor the mailbox refuses starts again from the oldest event the mailbox still has, once per sweep. Turns that were already delivered are not delivered twice. An administrator can force the same restart through `POST /v1/admin/conversation-projections/reset` with the full audience key and a reason.
+
 Legacy capture rows are migrated into pending bindings when they contain a usable open or adopt context, then the capture, capture-mailbox, progress, and legacy queue rows are cleared transactionally and their durable-map versions advance. Repeating the cutover is safe. Conversation links remain untouched and authoritative turns and receipts remain in the ledger.
 
 The product retention period for unresolved content-free gap and expiry evidence has not been decided. The current count bound prevents unbounded growth, but an operator-approved time limit or permanent audit-retention rule is still required.
