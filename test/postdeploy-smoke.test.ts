@@ -50,8 +50,8 @@ test("deployed staging smoke reaches every Fly service and the public portal", (
     "http://127.0.0.1:8080/healthz",
     "http://qm-admin.internal:8080/healthz",
     "http://qm-web-ui.flycast/healthz",
-    "http://qm-portal.internal:8080/healthz",
     "https://qm-portal.fly.dev/healthz",
+    "http://qm-portal.internal:8080/healthz",
   ]);
   assert.throws(() => deployedHealthUrls("wrong-app", "https://example.com"), /FLY_APP_NAME ending in -core/);
 });

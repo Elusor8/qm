@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createServer, type Server, type Socket } from "node:net";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { dotStuff, smtpDeliver, takeReply } from "../src/smtp.ts";
+import { authorizeQuery, hiddenRequestToken, testEnv } from "./helpers.ts";
 
 interface FakeSmtp {
   port: number;
@@ -150,4 +154,60 @@ test("STARTTLS mode refuses a server that does not advertise STARTTLS", async (t
 
 test("a connection refusal is reported rather than hanging", async () => {
   await assert.rejects(() => smtpDeliver(options(1, { timeoutMs: 2000 }), null));
+});
+
+test("a sign-in email that is still being sent when the machine is told to stop is delivered", async (t) => {
+  const smtp = await fakeSmtp();
+  t.after(() => smtp.close());
+  let claimStarted!: () => void;
+  const sending = new Promise<void>((resolve) => (claimStarted = resolve));
+  const core = createHttpServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      if (req.method !== "POST") return void res.writeHead(404).end();
+      claimStarted();
+      setTimeout(() => res.end(JSON.stringify({ claimed: (JSON.parse(body) as { ids: string[] }).ids[0] })), 300);
+    });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => core.close());
+  const free = createServer().listen(0, "127.0.0.1");
+  await once(free, "listening");
+  const { port } = free.address() as AddressInfo;
+  free.close();
+  await once(free, "close");
+
+  const child = spawn(process.execPath, ["src/index.ts"], {
+    cwd: new URL("..", import.meta.url),
+    env: testEnv({
+      PATH: process.env.PATH,
+      PORT: String(port),
+      CORE_API_URL: `http://127.0.0.1:${(core.address() as AddressInfo).port}`,
+      AUTH_EMAIL_TRANSPORT: "smtp",
+      SMTP_HOST: "127.0.0.1",
+      SMTP_PORT: String(smtp.port),
+      SMTP_USERNAME: "user",
+      SMTP_PASSWORD: "pass",
+      SMTP_TLS: "none",
+    }),
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  t.after(() => child.kill("SIGKILL"));
+  const exited = once(child, "exit");
+  await once(child.stdout, "data");
+
+  const base = `http://127.0.0.1:${port}`;
+  const page = await fetch(`${base}/authorize?${authorizeQuery()}`);
+  const submitted = await fetch(`${base}/authorize`, {
+    method: "POST",
+    body: new URLSearchParams({ request: hiddenRequestToken(await page.text()), email: "admin@example.com" }),
+  });
+  assert.equal(submitted.status, 200);
+  await submitted.text();
+  await sending;
+  child.kill("SIGTERM");
+  assert.deepEqual(await exited, [0, null]);
+  assert.equal(smtp.messages.length, 1);
 });

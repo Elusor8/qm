@@ -35,6 +35,7 @@ export async function startServer(): Promise<void> {
     const b = ((await r.json()) as { branding?: { selfLabel?: unknown } }).branding;
     return typeof b?.selfLabel === "string" ? { selfLabel: b.selfLabel } : {};
   });
+  const sends = new Set<Promise<void>>();
   const handle = createAuthHandler({
     cfg: CFG,
     signingKey,
@@ -44,6 +45,10 @@ export async function startServer(): Promise<void> {
     brandName: () => {
       void branding.forRender();
       return branding.current().selfLabel || CFG.brandName;
+    },
+    onBackgroundTask: (task) => {
+      const send = task.catch(() => undefined).finally(() => sends.delete(send));
+      sends.add(send);
     },
   });
   const server = createServer((req, res) => {
@@ -62,6 +67,13 @@ export async function startServer(): Promise<void> {
         "[auth] CORE_SIGNING_SECRET unset — core will reject the single-use claims that make links and codes one-shot",
       );
   });
+  // The sign-in page is answered before its email is sent, so an idle machine can be stopped mid-send.
+  const shutdown = (): void => {
+    server.close(() => void Promise.all(sends).then(() => process.exit(0)));
+    server.closeIdleConnections();
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

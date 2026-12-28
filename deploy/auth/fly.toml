@@ -1,5 +1,8 @@
 app = "qm-auth"
 primary_region = "sjc"
+# Long enough to finish a sign-in email. These belong above the first [table], or Fly ignores them.
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
 
 [env]
   QM_DEPLOYMENT_ID = "qm-v2:personal:acme:qm"
@@ -16,9 +19,9 @@ primary_region = "sjc"
 [http_service]
   internal_port = 8080
   force_https = false
-  auto_stop_machines = false
+  auto_stop_machines = "stop"
   auto_start_machines = true
-  min_machines_running = 1
+  min_machines_running = 0
 
   [http_service.concurrency]
     type = "requests"
@@ -28,9 +31,6 @@ primary_region = "sjc"
 [[vm]]
   size = "shared-cpu-1x"
   memory = "512mb"
-
-kill_signal = "SIGTERM"
-kill_timeout = "10s"
 
 [checks]
   [checks.health]

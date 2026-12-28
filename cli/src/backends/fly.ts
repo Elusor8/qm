@@ -481,6 +481,10 @@ function flyLiveSession(app: string, machineId: string): void {
   fly(["ssh", "console", "-a", app, "--machine", machineId, "--command", flyLiveSessionCommand(), "--quiet"]);
 }
 
+function flyWakeCommand(app: string): string {
+  return `node -e "fetch('http://${app}.flycast/healthz',{signal:AbortSignal.timeout(30000)}).then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))"`;
+}
+
 function flyOrgApps(flyOrg: string): Set<string> {
   const raw = fly(["apps", "list", "--org", flyOrg, "--json"]);
   let parsed: unknown;
@@ -1539,6 +1543,7 @@ export async function flyCheckLive(
   const orgApps = flyOrgApps(ctx.flyOrg);
   const expectedId = flyDeploymentId(ctx.flyOrg, ctx.orgId, ctx.appPrefix);
   const failures: string[] = [];
+  const idleApps: string[] = [];
   let coreMachineId = "";
   for (const workload of workloads) {
     const app = `${ctx.appPrefix}-${workload}`;
@@ -1567,7 +1572,23 @@ export async function flyCheckLive(
       failures.push(`${app}: no deployed machine`);
       continue;
     }
-    const notStarted = machines.filter((machine) => machine.state !== "started");
+    const plugin = plugins.get(workload);
+    const toml = firstParty.has(workload)
+      ? deriveToml(ctx, workload as ServiceName)
+      : pluginTomlContent(
+          ctx.appPrefix,
+          ctx.flyOrg,
+          ctx.orgId,
+          config.publicUrl,
+          config.services.includes("portal"),
+          ctx.region,
+          plugin!,
+          brandEnvOf(config),
+        );
+    // An app that may scale to zero is stopped while idle; the next request starts it.
+    const scalesToZero = /^\s*min_machines_running\s*=\s*0\s*$/m.test(toml);
+    const asleep = machines.filter((machine) => scalesToZero && machine.state === "stopped");
+    const notStarted = machines.filter((machine) => machine.state !== "started" && !asleep.includes(machine));
     if (notStarted.length) {
       failures.push(
         `${app}: machine state is ${notStarted.map((machine) => machine.state ?? "unknown").join(", ")} instead of started`,
@@ -1620,21 +1641,7 @@ export async function flyCheckLive(
       );
       continue;
     }
-    const plugin = plugins.get(workload);
-    const expectedEnv = generatedTomlEnv(
-      firstParty.has(workload)
-        ? deriveToml(ctx, workload as ServiceName)
-        : pluginTomlContent(
-            ctx.appPrefix,
-            ctx.flyOrg,
-            ctx.orgId,
-            config.publicUrl,
-            config.services.includes("portal"),
-            ctx.region,
-            plugin!,
-            brandEnvOf(config),
-          ),
-    );
+    const expectedEnv = generatedTomlEnv(toml);
     const envDrift = machines.flatMap((machine, index) =>
       Object.entries(expectedEnv).flatMap(([name, value]) =>
         machine.config?.env?.[name] === value ? [] : [`machine ${index + 1} env ${name}`],
@@ -1645,14 +1652,21 @@ export async function flyCheckLive(
       continue;
     }
     if (workload === "core") coreMachineId = machines[0]?.id ?? machines[0]?.ID ?? "";
+    if (asleep.length === machines.length) {
+      // A crashed app is stopped too, so it has to start and answer below. The portal does that on its public URL.
+      if (workload !== "portal") idleApps.push(app);
+      if (report) step(`${app}: identity/config-matched, asleep while idle`);
+      continue;
+    }
     try {
       const rawChecks = JSON.parse(fly(["checks", "list", "-a", app, "--json"])) as unknown;
       if (!rawChecks || typeof rawChecks !== "object" || Array.isArray(rawChecks)) {
         failures.push(`${app}: health checks returned invalid JSON`);
         continue;
       }
-      const checks = Object.values(rawChecks as Record<string, unknown>)
-        .flatMap((value) => (Array.isArray(value) ? value : []))
+      const asleepIds = new Set(asleep.map((machine) => machine.id ?? machine.ID));
+      const checks = Object.entries(rawChecks as Record<string, unknown>)
+        .flatMap(([machineId, value]) => (Array.isArray(value) && !asleepIds.has(machineId) ? value : []))
         .filter((value): value is Record<string, unknown> => !!value && typeof value === "object");
       if (!checks.length) {
         failures.push(`${app}: no health checks reported`);
@@ -1671,8 +1685,22 @@ export async function flyCheckLive(
     }
     if (report)
       step(
-        `${app}: ${machines.length} started, identity/config-matched, healthy machine${machines.length === 1 ? "" : "s"}`,
+        `${app}: ${machines.length - asleep.length} started, identity/config-matched, healthy machine${machines.length - asleep.length === 1 ? "" : "s"}`,
       );
+  }
+
+  for (const app of idleApps) {
+    if (!coreMachineId) {
+      failures.push(`${app}: cannot wake the idle app without an identified core machine`);
+      continue;
+    }
+    try {
+      const core = `${ctx.appPrefix}-core`;
+      fly(["ssh", "console", "-a", core, "--machine", coreMachineId, "--command", flyWakeCommand(app), "--quiet"]);
+      if (report) step(`${app}: started on request and healthy`);
+    } catch (error) {
+      failures.push(`${app}: idle app did not start and answer /healthz: ${errMessage(error)}`);
+    }
   }
 
   const coreEnv = config.env.core ?? {};
@@ -1691,7 +1719,7 @@ export async function flyCheckLive(
 
   const healthUrl = `${config.publicUrl.replace(/\/$/, "")}/healthz`;
   try {
-    const response = await (opts.fetchImpl ?? fetch)(healthUrl, { signal: AbortSignal.timeout(10_000) });
+    const response = await (opts.fetchImpl ?? fetch)(healthUrl, { signal: AbortSignal.timeout(30_000) });
     if (!response.ok) failures.push(`${healthUrl}: HTTP ${response.status}`);
     else if (report) step(`${healthUrl}: HTTP ${response.status}`);
   } catch (error) {
