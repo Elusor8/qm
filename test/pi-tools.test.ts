@@ -757,7 +757,7 @@ test("a very long external result is screened as the agent will see it, not refu
   assert.equal(output.content[0]!.text, screened);
 });
 
-test("an unscreened external result that is cut short still reports its original length", async () => {
+test("an unscreened external result that is cut short reports its full length, not the cut one", async () => {
   const ref: ToolContextRef = {
     current: {
       ...fakeToolContext(),

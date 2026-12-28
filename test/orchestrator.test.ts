@@ -2769,6 +2769,37 @@ test("Auto screens long external content in full and refuses it past the limit",
   );
 });
 
+test("Auto withholds the files a slow screener has no time left for", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const screener: SecurityScreener = {
+    provider: "example-screen",
+    shadow: false,
+    async classify({ payload }) {
+      if (payload.includes("slow file")) t.mock.timers.setTime(Date.now() + 120_000);
+      return { verdict: { decision: "auto" }, score: 0.1, threshold: 0.7 };
+    },
+  };
+  const built = freshApp({}, screener);
+  const attachments = await Promise.all(
+    ["quick file", "slow file", "late file"].map(async (content) => {
+      const blob = await built.blobTransfer.put(Buffer.from(content));
+      return {
+        name: `${content.split(" ")[0]}.txt`,
+        mimetype: "text/plain",
+        sizeBytes: blob.sizeBytes,
+        blobId: blob.blobId,
+      };
+    }),
+  );
+  const result = await built.app.turn(dm("summarize these", { attachments }));
+  assert.equal(result.status, "ok");
+  const entries = await built.sessions.getEntries(result.sessionId!);
+  const event = entries.find((entry) => (entry.payload as { kind?: string } | null)?.kind === "file_event");
+  assert.deepEqual((event?.payload as { issues?: string[] } | undefined)?.issues, [
+    "late.txt — withheld by the external-data security screen",
+  ]);
+});
+
 test("Auto screens a long text file in full and withholds one that is flagged or too long to read", async () => {
   const pad = "x".repeat(10_000);
   const send = async (content: string) => {

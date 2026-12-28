@@ -26,6 +26,13 @@ export const oversizeVerdict = (): SecurityScreenVerdict => ({
   reason: `too long for the security screen to read, over ${MAX_SCREENED_CONTENT_CHARS} characters`,
 });
 
+export const ATTACHMENT_SCREEN_BUDGET_MS = 120_000;
+
+export const lateAttachmentVerdict = (): SecurityScreenVerdict => ({
+  decision: "strict",
+  reason: "the security screen ran out of time before reaching this file",
+});
+
 const SCREEN_BATCH = 4;
 
 export function createPayloadPartScreener(deps: Pick<OrchestratorDeps, "securityScreenTimeoutMs">) {

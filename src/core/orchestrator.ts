@@ -166,7 +166,9 @@ import {
 } from "./orchestrator/prompt-blocks.ts";
 import { createCompaction } from "./orchestrator/compaction.ts";
 import {
+  ATTACHMENT_SCREEN_BUDGET_MS,
   createPayloadPartScreener,
+  lateAttachmentVerdict,
   createSecurityClassifier,
   oversizeVerdict,
 } from "./orchestrator/security-screen.ts";
@@ -2071,6 +2073,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           },
         });
 
+        let attachmentScreenStartedAt: number | undefined;
         const inbound =
           input.attachments?.length && !strictReadOnly
             ? await materializeInbound(
@@ -2083,6 +2086,10 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                 securityPolicy.inboundScreening === "external" &&
                   (deps.securityScreener || deps.harness.models.screenSecurity)
                   ? async ({ content }) => {
+                      attachmentScreenStartedAt ??= Date.now();
+                      if (Date.now() - attachmentScreenStartedAt >= ATTACHMENT_SCREEN_BUDGET_MS) {
+                        return lateAttachmentVerdict();
+                      }
                       const payloads = securityScreenPayloads({
                         surface: "attachment",
                         text: "",
