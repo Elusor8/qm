@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import {
   chmodSync,
@@ -35,6 +35,7 @@ import { CodexAppServer, redactCodexDiagnostics } from "../src/harness/codex-app
 import { DEFAULT_CODEX_MODEL_ID } from "../src/model/pi-models.ts";
 import { readCodexOAuthAuthFile } from "../src/harness/codex-auth.ts";
 import { acquireCodexOAuthAuthLock } from "../src/harness/codex-auth.ts";
+import { sleep } from "../src/util/async.ts";
 import { assertFlaggedReadHeldBack, flaggedRead } from "./support/flagged-read.ts";
 
 const replaySmokeItems = [
@@ -184,6 +185,73 @@ rl.on("line", (line) => {
   );
   chmodSync(path, 0o755);
   return path;
+}
+
+function twoReadsThenCodexBinary(dir: string, ending: string): string {
+  const path = join(dir, "two-reads-codex");
+  writeFileSync(
+    path,
+    `#!/usr/bin/env node
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+const read = (path) => send({ id: path, method: "item/tool/call", params: { threadId: "thread-two", turnId: "turn-two", callId: path, tool: "read", arguments: { path } } });
+process.on("SIGTERM", () => setTimeout(() => process.exit(0), 200));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: {} });
+  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thread-two" } } });
+  if (msg.method !== "turn/start") return;
+  send({ id: msg.id, result: { turn: { id: "turn-two", status: "inProgress", items: [] } } });
+  read("first");
+  read("second");
+  ${ending}
+});
+`,
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+async function runTwoReads(t: TestContext, ending: string, read: (path: string) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), "qm-codex-two-reads-"));
+  const harness = createCodexHarness({
+    binaryPath: twoReadsThenCodexBinary(dir, ending),
+    env: testHarnessEnv(dir),
+    turnWallClockMs: 10_000,
+  });
+  t.after(async () => {
+    await harness.turns.close?.();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const entries: SessionEntry[] = [];
+  const scope = { kind: "org", id: "test" } as unknown as ScopeId;
+  const turn: HarnessTurnInput = {
+    session: { id: "two-reads" } as Session,
+    input: "read both files",
+    systemPrompt: "be concise",
+    history: [],
+    scopeLabel: scope,
+    orgScopeId: scope,
+    tools: {
+      read: async (path: string) => {
+        await read(path);
+        return { content: path, sourceScopeId: null };
+      },
+    } as unknown as HarnessTurnInput["tools"],
+    emit: async (entry) => {
+      const saved = {
+        ...entry,
+        sessionId: "two-reads",
+        seq: entries.length + 1,
+        createdAt: Date.now(),
+      } as SessionEntry;
+      entries.push(saved);
+      return saved;
+    },
+    recordModelCall: () => {},
+  };
+  return { harness, turn, entries };
 }
 
 function concurrentCodexBinary(dir: string): string {
@@ -1028,6 +1096,39 @@ test("Codex never receives tool output that its own model flags on the same app-
     },
   });
   assertFlaggedReadHeldBack(result.reply, entries);
+});
+
+test("Codex keeps a turn open until the tools it already asked for have finished", async (t) => {
+  const { harness, turn, entries } = await runTwoReads(
+    t,
+    'send({ method: "turn/completed", params: { threadId: "thread-two", turn: { id: "turn-two", status: "completed", items: [{ type: "agentMessage", text: "done", phase: "final_answer" }] } } });',
+    () => sleep(50),
+  );
+  const result = await harness.turns.runTurn(turn);
+  assert.equal(result.reply, "done");
+  assert.deepEqual(
+    entries.flatMap((entry) =>
+      entry.type === "tool_result" || entry.type === "assistant" ? [(entry.payload as { result?: string }).result] : [],
+    ),
+    ["first", "second", undefined],
+  );
+});
+
+test("Codex starts no waiting tool after the app-server breaks the protocol", async (t) => {
+  const reads: string[] = [];
+  const { harness, turn } = await runTwoReads(t, 'process.stdout.write("not json\\n");', async (path) => {
+    reads.push(path);
+    await sleep(50);
+  });
+  await assert.rejects(harness.turns.runTurn(turn));
+  await sleep(100);
+  assert.deepEqual(reads, ["first"]);
+});
+
+test("Codex starts nothing new once its harness is closed", async (t) => {
+  const { harness, turn } = await runTwoReads(t, "", async () => {});
+  await harness.turns.close?.();
+  await assert.rejects(harness.turns.runTurn(turn), /harness is closed/);
 });
 
 test("Codex spawn failure does not hang run or cleanup", async () => {

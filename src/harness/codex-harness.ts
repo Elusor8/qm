@@ -138,6 +138,8 @@ type ActiveTurn = {
   threadId: string;
   turn: HarnessTurnInput;
   tools: Map<string, BridgedTool>;
+  toolTail: Promise<unknown>;
+  finished: boolean;
   resolve(turn: CodexTurn): void;
   reject(error: Error): void;
   responseItems: CodexItem[];
@@ -587,7 +589,10 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
             state.reject(new CodexRpcError("Codex app-server sent an invalid turn/completed payload"));
             return;
           }
-          state.resolve(completed.items?.length ? completed : { ...completed, items: state.completedItems });
+          state.finished = true;
+          void state.toolTail.then(() =>
+            state.resolve(completed.items?.length ? completed : { ...completed, items: state.completedItems }),
+          );
         }
       },
       onRequest: async (method, params) => {
@@ -595,37 +600,44 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
         const p = (params ?? {}) as Record<string, unknown>;
         const threadId = String(p.threadId ?? "");
         const state = active.get(threadId);
-        if (!state || state.server !== server) throw new Error("inactive Codex thread");
+        if (!state || state.server !== server || state.finished) throw new Error("inactive Codex thread");
         const name = String(p.tool ?? "");
         const callId = String(p.callId ?? "");
         if (threadId !== state.threadId && !codexChildToolAllowed(name))
           throw new Error(`Codex child requested unavailable tool ${name}`);
         const tool = state.tools.get(name);
         if (!tool) throw new Error(`Codex requested unavailable tool ${name}`);
-        state.responseItems.push({
-          type: "function_call",
-          call_id: callId,
-          name,
-          arguments: JSON.stringify(p.arguments ?? {}),
+        const answer = state.toolTail.then(async () => {
+          const failure = server.error();
+          if (failure) throw failure;
+          if (active.get(threadId) !== state) throw new Error("inactive Codex thread");
+          state.responseItems.push({
+            type: "function_call",
+            call_id: callId,
+            name,
+            arguments: JSON.stringify(p.arguments ?? {}),
+          });
+          try {
+            const result = await tool.execute(callId, p.arguments ?? {});
+            const output = toolText(result);
+            state.responseItems.push({ type: "function_call_output", call_id: callId, output });
+            if (result.terminate || state.turn.cancel?.aborted)
+              setImmediate(() => {
+                const requestingTurnId = String(p.turnId ?? "");
+                if (threadId !== state.threadId && requestingTurnId) {
+                  void server.request("turn/interrupt", { threadId, turnId: requestingTurnId }).catch(() => undefined);
+                }
+                void state.interrupt?.();
+              });
+            return { contentItems: [{ type: "inputText", text: output }], success: true };
+          } catch (error) {
+            const output = error instanceof Error ? error.message : String(error);
+            state.responseItems.push({ type: "function_call_output", call_id: callId, output });
+            return { contentItems: [{ type: "inputText", text: output }], success: false };
+          }
         });
-        try {
-          const result = await tool.execute(callId, p.arguments ?? {});
-          const output = toolText(result);
-          state.responseItems.push({ type: "function_call_output", call_id: callId, output });
-          if (result.terminate || state.turn.cancel?.aborted)
-            setImmediate(() => {
-              const requestingTurnId = String(p.turnId ?? "");
-              if (threadId !== state.threadId && requestingTurnId) {
-                void server.request("turn/interrupt", { threadId, turnId: requestingTurnId }).catch(() => undefined);
-              }
-              void state.interrupt?.();
-            });
-          return { contentItems: [{ type: "inputText", text: output }], success: true };
-        } catch (error) {
-          const output = error instanceof Error ? error.message : String(error);
-          state.responseItems.push({ type: "function_call_output", call_id: callId, output });
-          return { contentItems: [{ type: "inputText", text: output }], success: false };
-        }
+        state.toolTail = answer.catch(() => undefined);
+        return answer;
       },
     });
     return server;
@@ -774,6 +786,7 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
 
   const runPrompt = async (turn: HarnessTurnInput, toolsEnabled = true): Promise<HarnessTurnResult> => {
     if (turn.cancel?.aborted) return { reply: "", stopped: true };
+    if (closeAbort.signal.aborted) throw new Error("Codex harness is closed");
     setupUsers += 1;
     let setupUserReleased = false;
     const releaseSetupUser = () => {
@@ -1052,6 +1065,8 @@ export function createCodexHarness(opts: CodexHarnessOptions = {}): Harness {
         threadId,
         turn,
         tools: new Map(tools.map((tool) => [tool.name, tool])),
+        toolTail: Promise.resolve(),
+        finished: false,
         resolve: resolveCompleted,
         reject: rejectCompleted,
         responseItems: [],

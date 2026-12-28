@@ -135,10 +135,10 @@ export class CodexAppServer {
   private readonly cancelledRequestIds = new Set<JsonRpcId>();
   private writeTail = Promise.resolve();
   private eventTail = Promise.resolve();
-  private requestTail = Promise.resolve();
   private stderr = "";
   private closed = false;
   private closeError: Error | null = null;
+  private failure: Error | null = null;
   private readonly processClosed: Promise<void>;
 
   constructor(options: CodexAppServerOptions) {
@@ -177,7 +177,7 @@ export class CodexAppServer {
   }
 
   error(): Error | null {
-    return this.closeError;
+    return this.closeError ?? this.failure;
   }
 
   async initialize(): Promise<void> {
@@ -216,8 +216,7 @@ export class CodexAppServer {
       const onAbort = () => {
         if (!this.pending.delete(id)) return;
         if (this.cancelledRequestIds.size >= MAX_CANCELLED_REQUEST_IDS) {
-          this.failAll(new CodexRpcError("Codex app-server exceeded its cancelled request limit"));
-          this.process.kill("SIGTERM");
+          this.abandon(new CodexRpcError("Codex app-server exceeded its cancelled request limit"));
         } else {
           this.cancelledRequestIds.add(id);
         }
@@ -293,10 +292,7 @@ export class CodexAppServer {
       await this.options.onNotification(message.method, message.params);
       return;
     }
-    const { id, method, params } = message;
-    this.requestTail = this.requestTail
-      .then(() => this.answer(id, method, params))
-      .catch((error) => this.abandon(error));
+    void this.answer(message.id, message.method, message.params).catch((error) => this.abandon(error));
   }
 
   private async answer(id: JsonRpcId, method: string, params: unknown): Promise<void> {
@@ -309,7 +305,8 @@ export class CodexAppServer {
   }
 
   private abandon(error: unknown): void {
-    this.failAll(error instanceof Error ? error : new Error(String(error)));
+    this.failure ??= error instanceof Error ? error : new Error(String(error));
+    this.failAll(this.failure);
     this.process.kill("SIGTERM");
   }
 
