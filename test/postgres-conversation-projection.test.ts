@@ -76,6 +76,210 @@ test("Postgres reader atomically versions checkpoint, outbox and bounded skip ev
   assert.equal(await store.held(key, "subscription-0"), false);
 });
 
+test("Postgres reader reset clears the stored cursor and bumps the version", { skip }, async () => {
+  const resetAudience = { ...audience, externalPrincipalRef: "reset-reader" };
+  const store = createPostgresProjectionReaderStore(URL!);
+  await store.acceptPage({ audience: resetAudience, expectedVersion: 0, jobs: [], skips: [], afterCursor: "refused" });
+  assert.equal(await store.reset(resetAudience, 1, "E_BAD_CURSOR", "cursor is invalid"), true);
+  assert.equal(await store.reset(resetAudience, 1, "E_BAD_CURSOR", "cursor is invalid"), false);
+  const checkpoint = await store.get(resetAudience);
+  assert.deepEqual([checkpoint.afterCursor, checkpoint.version, checkpoint.recoveryCode], [null, 2, "E_BAD_CURSOR"]);
+});
+
+test("Postgres gap holds follow the newest revision, whichever version of the code wrote them", { skip }, async () => {
+  const gapAudience = { ...audience, externalPrincipalRef: "gap-reader" };
+  const key = projectionReaderAudienceKey(gapAudience);
+  const store = createPostgresProjectionReaderStore(URL!);
+  const pg = createPgPool(URL!, []);
+  const replay = (projectionRevision: number) => ({
+    id: "gap:event",
+    audienceKey: key,
+    eventId: "gap-event",
+    projectionRevision,
+    destinationRevision: 1,
+    payload: { projectionRevision },
+    createdAt: Date.now(),
+    availableAt: Date.now(),
+    attempts: 0,
+    state: "ready" as const,
+    subscriptionKey: "gap-subscription",
+    msgId: "gap-msg",
+  });
+  const gap = (projectionRevision: number) => ({
+    projectionRevision,
+    msgId: "gap-msg",
+    code: "E_RETAINED_EVENT_GAP",
+    subscriptionKey: "gap-subscription",
+  });
+  const accept = async (jobs: ReturnType<typeof replay>[], skips: ReturnType<typeof gap>[]) =>
+    assert.equal(
+      await store.acceptPage({
+        audience: gapAudience,
+        expectedVersion: (await store.get(gapAudience)).version,
+        jobs,
+        skips,
+        afterCursor: "cursor",
+      }),
+      true,
+    );
+  const held = () => store.held(key, "gap-subscription");
+  const rewriteRevision = (projectionRevision: number | null) =>
+    pg.query("UPDATE agent_conversation_projection_holds SET projection_revision=$2 WHERE audience_key=$1", [
+      key,
+      projectionRevision,
+    ]);
+
+  await accept([replay(1)], [gap(2)]);
+  assert.equal(await held(), true);
+  await accept([replay(2)], [gap(4)]);
+  assert.equal(await held(), true);
+  await accept([replay(1)], []);
+  assert.equal(await held(), true);
+
+  for (const writtenByOldInstance of [null, 2]) {
+    await rewriteRevision(writtenByOldInstance);
+    await accept([replay(1)], []);
+    assert.equal(await held(), true);
+  }
+
+  await rewriteRevision(4);
+  assert.equal(await store.releaseGap(gapAudience, "gap-msg", "operator accepted incomplete history"), true);
+  await accept([replay(1)], [gap(2)]);
+  await accept([], [gap(4)]);
+  assert.equal(await held(), false);
+  await accept([], [gap(6)]);
+  assert.equal(await held(), true);
+  await accept([replay(7)], []);
+  assert.equal(await held(), false);
+  await accept([replay(9)], [gap(8)]);
+  await accept([], [gap(8)]);
+  assert.equal(await held(), false);
+
+  await rewriteRevision(null);
+  await accept([], [gap(8)]);
+  assert.equal(await held(), false);
+  await rewriteRevision(null);
+  await accept([], [gap(10)]);
+  assert.equal(await held(), true);
+
+  await accept([replay(10)], []);
+  assert.equal(await held(), false);
+  await pg.query(
+    "INSERT INTO agent_conversation_projection_skips(audience_key,projection_revision,msg_id,code,created_at) VALUES($1,12,'gap-msg','E_RETAINED_EVENT_GAP',$2)",
+    [key, Date.now()],
+  );
+  assert.equal(await store.releaseGap(gapAudience, "gap-msg", "operator accepted incomplete history"), true);
+  await accept([], [gap(12)]);
+  assert.equal(await held(), false);
+});
+
+test("Postgres gap learns its conversation from an older turn, without being released", { skip }, async () => {
+  const lateAudience = { ...audience, externalPrincipalRef: "late-gap-reader" };
+  const key = projectionReaderAudienceKey(lateAudience);
+  const store = createPostgresProjectionReaderStore(URL!);
+  await store.acceptPage({
+    audience: lateAudience,
+    expectedVersion: 0,
+    jobs: [],
+    skips: [{ projectionRevision: 4, msgId: "late-msg", code: "E_RETAINED_EVENT_GAP" }],
+    afterCursor: "cursor-4",
+  });
+  assert.equal(await store.held(key, "unrelated"), true);
+  await store.acceptPage({
+    audience: lateAudience,
+    expectedVersion: 1,
+    jobs: [
+      {
+        id: "late:event",
+        audienceKey: key,
+        eventId: "late-event",
+        projectionRevision: 1,
+        destinationRevision: 1,
+        payload: {},
+        createdAt: Date.now(),
+        availableAt: Date.now(),
+        attempts: 0,
+        state: "ready",
+        subscriptionKey: "late-subscription",
+        msgId: "late-msg",
+      },
+    ],
+    skips: [],
+    afterCursor: "cursor-1",
+  });
+  assert.equal(await store.held(key, "unrelated"), false);
+  assert.equal(await store.held(key, "late-subscription"), true);
+});
+
+test("Postgres waiting work replaced by a later revision keeps its place in the queue", { skip }, async () => {
+  const placeAudience = { ...audience, externalPrincipalRef: "place-reader" };
+  const key = projectionReaderAudienceKey(placeAudience);
+  const store = createPostgresProjectionReaderStore(URL!);
+  for (const projectionRevision of [1, 2])
+    await store.acceptPage({
+      audience: placeAudience,
+      expectedVersion: projectionRevision - 1,
+      jobs: [
+        {
+          id: "place:event",
+          audienceKey: key,
+          eventId: "place-event",
+          projectionRevision,
+          destinationRevision: projectionRevision * 100,
+          payload: { projectionRevision },
+          createdAt: projectionRevision * 10,
+          availableAt: projectionRevision * 10,
+          attempts: 0,
+          state: "ready",
+          subscriptionKey: "place-subscription",
+          msgId: "place-msg",
+        },
+      ],
+      skips: [],
+      afterCursor: "cursor",
+    });
+  const row = (await store.allOutbox(500)).find((job) => job.id === "place:event")!;
+  assert.deepEqual(
+    [row.projectionRevision, row.destinationRevision, row.payload, row.createdAt, row.availableAt],
+    [2, 200, { projectionRevision: 2 }, 10, 10],
+  );
+});
+
+test("Postgres expired work read again starts a new retention period", { skip }, async () => {
+  const expiredAudience = { ...audience, externalPrincipalRef: "expired-reader" };
+  const key = projectionReaderAudienceKey(expiredAudience);
+  const store = createPostgresProjectionReaderStore(URL!);
+  const read = async (createdAt: number) =>
+    store.acceptPage({
+      audience: expiredAudience,
+      expectedVersion: (await store.get(expiredAudience)).version,
+      jobs: [
+        {
+          id: "expired:event",
+          audienceKey: key,
+          eventId: "expired-event",
+          projectionRevision: 1,
+          destinationRevision: 0,
+          payload: { createdAt },
+          createdAt,
+          availableAt: createdAt,
+          attempts: 0,
+          state: "ready",
+          subscriptionKey: "expired-subscription",
+          msgId: "expired-msg",
+        },
+      ],
+      skips: [],
+      afterCursor: "cursor",
+    });
+  await read(5);
+  await store.prune(10);
+  await read(20);
+  await store.prune(10);
+  const row = (await store.allOutbox(500)).find((job) => job.id === "expired:event");
+  assert.deepEqual([row?.state, row?.payload], ["ready", { createdAt: 20 }]);
+});
+
 test("Postgres concurrent reader versions cannot regress accepted progress", { skip }, async () => {
   const concurrentAudience = { ...audience, externalPrincipalRef: "concurrent-reader" };
   const first = createPostgresProjectionReaderStore(URL!);

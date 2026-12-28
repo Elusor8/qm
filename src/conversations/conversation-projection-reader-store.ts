@@ -1,4 +1,4 @@
-import { createPgPool, withPgTransaction, type PgPool } from "../persistence/pg-pool.ts";
+import { createPgPool, withPgTransaction, type PgPool, type PoolClient } from "../persistence/pg-pool.ts";
 
 export const PROJECTION_CONTENT_RETENTION_MS = 14 * 24 * 60 * 60_000;
 export const PROJECTION_RETENTION_SWEEP_MS = 60 * 60_000;
@@ -139,6 +139,22 @@ export async function retireLegacyConversationProjection(pg: PgPool): Promise<vo
   });
 }
 
+const HOLDING_GAP_CODES = ["E_RETAINED_EVENT_GAP", "E_PROOF_UNAVAILABLE"];
+
+function releasedBy(jobs: ProjectionOutboxJob[], marker: ProjectionSkipMarker): ProjectionSkipMarker {
+  const recovered = jobs.some(
+    (job) => job.msgId === marker.msgId && job.projectionRevision >= marker.projectionRevision,
+  );
+  return recovered && marker.releasedAt === undefined
+    ? { ...marker, releasedAt: Date.now(), resolution: "authoritative recovery" }
+    : marker;
+}
+
+function replacing(accepted: ProjectionOutboxJob | undefined, job: ProjectionOutboxJob): ProjectionOutboxJob {
+  if (!accepted || accepted.state === "expired") return job;
+  return { ...job, createdAt: accepted.createdAt, availableAt: accepted.availableAt };
+}
+
 function initial(audience: ProjectionReaderAudience): ProjectionReaderCheckpoint {
   return { ...audience, afterCursor: null, version: 0, updatedAt: 0 };
 }
@@ -160,40 +176,35 @@ export function createMemoryProjectionReaderStore(): ProjectionReaderStore {
       for (const job of input.jobs) {
         const existing = outbox.get(job.id);
         if (!existing || existing.state === "expired" || existing.projectionRevision < job.projectionRevision)
-          outbox.set(job.id, structuredClone(job));
+          outbox.set(job.id, structuredClone(replacing(existing, job)));
         subscriptions.set(JSON.stringify([key, job.msgId]), {
           subscriptionKey: job.subscriptionKey,
           updatedAt: Date.now(),
         });
-        for (const [holdKey, hold] of holds)
-          if (holdKey.startsWith(`${key}\u0000${job.msgId}\u0000`) && hold.releasedAt === undefined)
-            holds.set(holdKey, { ...hold, releasedAt: Date.now(), resolution: "authoritative recovery" });
       }
-      for (const marker of input.skips) {
-        if (!["E_RETAINED_EVENT_GAP", "E_PROOF_UNAVAILABLE"].includes(marker.code)) continue;
-        if (input.jobs.some((job) => job.msgId === marker.msgId)) continue;
-        const holdKey = `${key}\u0000${marker.msgId}\u0000${marker.code}`;
-        const prior = holds.get(holdKey);
-        if (!prior) holds.set(holdKey, structuredClone(marker));
-        else if (prior.releasedAt === undefined && marker.subscriptionKey)
-          holds.set(holdKey, { ...prior, subscriptionKey: marker.subscriptionKey });
-      }
-      const recovered = new Set(input.jobs.map((job) => job.msgId));
-      const nextMarkers = [
-        ...(markers.get(key) ?? []).map((marker) =>
-          recovered.has(marker.msgId) && marker.releasedAt === undefined
-            ? { ...marker, releasedAt: Date.now(), resolution: "authoritative recovery" }
-            : marker,
-        ),
-        ...input.skips.map((marker) =>
-          recovered.has(marker.msgId)
-            ? { ...marker, releasedAt: Date.now(), resolution: "authoritative recovery" }
-            : marker,
+      const prior = markers.get(key) ?? [];
+      const evidence = [
+        ...prior,
+        ...input.skips.filter(
+          (skip) => !prior.some((row) => row.projectionRevision === skip.projectionRevision && row.code === skip.code),
         ),
       ]
-        .sort((a, b) => a.projectionRevision - b.projectionRevision)
-        .slice(-100);
-      markers.set(key, nextMarkers);
+        .map((marker) => releasedBy(input.jobs, marker))
+        .sort((a, b) => a.projectionRevision - b.projectionRevision);
+      for (const marker of evidence.filter((row) => HOLDING_GAP_CODES.includes(row.code))) {
+        const holdKey = `${key}\u0000${marker.msgId}\u0000${marker.code}`;
+        const hold = holds.get(holdKey);
+        const subscriptionKey = marker.subscriptionKey ?? hold?.subscriptionKey;
+        if (!hold || marker.projectionRevision > hold.projectionRevision)
+          holds.set(holdKey, { ...marker, ...(subscriptionKey ? { subscriptionKey } : {}) });
+      }
+      for (const [holdKey, hold] of holds) {
+        if (!holdKey.startsWith(`${key}\u0000`)) continue;
+        const subscriptionKey =
+          hold.subscriptionKey ?? input.jobs.find((job) => job.msgId === hold.msgId)?.subscriptionKey;
+        holds.set(holdKey, { ...releasedBy(input.jobs, hold), ...(subscriptionKey ? { subscriptionKey } : {}) });
+      }
+      markers.set(key, evidence.slice(-100));
       checkpoints.set(key, {
         ...current,
         ...(input.afterCursor !== undefined ? { afterCursor: input.afterCursor } : {}),
@@ -211,6 +222,7 @@ export function createMemoryProjectionReaderStore(): ProjectionReaderStore {
       if (current.version !== expectedVersion) return false;
       checkpoints.set(key, {
         ...current,
+        afterCursor: null,
         version: current.version + 1,
         updatedAt: Date.now(),
         recoveryCode: code,
@@ -273,15 +285,18 @@ export function createMemoryProjectionReaderStore(): ProjectionReaderStore {
     },
     async releaseGap(audience, msgId, resolution) {
       const key = projectionReaderAudienceKey(audience);
-      const rows = markers.get(key) ?? [];
-      const index = rows.findIndex((row) => row.msgId === msgId && row.releasedAt === undefined);
       let released = false;
       for (const [holdKey, hold] of holds)
         if (holdKey.startsWith(`${key}\u0000${msgId}\u0000`) && hold.releasedAt === undefined) {
           holds.set(holdKey, { ...hold, releasedAt: Date.now(), resolution });
           released = true;
         }
-      if (index >= 0) rows[index] = { ...rows[index]!, releasedAt: Date.now(), resolution };
+      markers.set(
+        key,
+        (markers.get(key) ?? []).map((row) =>
+          row.msgId === msgId && row.releasedAt === undefined ? { ...row, releasedAt: Date.now(), resolution } : row,
+        ),
+      );
       return released;
     },
     async prune(cutoff) {
@@ -384,7 +399,26 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
     )`,
     `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS released_at BIGINT`,
     `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS resolution TEXT`,
+    `ALTER TABLE agent_conversation_projection_holds ADD COLUMN IF NOT EXISTS projection_revision BIGINT`,
   ]);
+
+  const holdNewestGaps = async (client: PoolClient, key: string): Promise<void> => {
+    await client.query(
+      `INSERT INTO agent_conversation_projection_holds AS hold
+        (audience_key,msg_id,code,subscription_key,created_at,released_at,resolution,projection_revision)
+       SELECT DISTINCT ON (msg_id,code)
+         audience_key,msg_id,code,subscription_key,created_at,released_at,resolution,projection_revision
+       FROM agent_conversation_projection_skips WHERE audience_key=$1 AND code=ANY($2)
+       ORDER BY msg_id,code,projection_revision DESC
+       ON CONFLICT(audience_key,msg_id,code) DO UPDATE SET
+         subscription_key=COALESCE(EXCLUDED.subscription_key,hold.subscription_key),
+         released_at=EXCLUDED.released_at,
+         resolution=EXCLUDED.resolution,
+         projection_revision=EXCLUDED.projection_revision
+       WHERE EXCLUDED.projection_revision > COALESCE(hold.projection_revision,-1)`,
+      [key, HOLDING_GAP_CODES],
+    );
+  };
 
   const rowCheckpoint = (audience: ProjectionReaderAudience, row?: Record<string, unknown>) =>
     row
@@ -424,8 +458,12 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,0,$9,$10,$11)
              ON CONFLICT(id) DO UPDATE SET
                projection_revision=EXCLUDED.projection_revision,
+               destination_revision=EXCLUDED.destination_revision,
                payload=EXCLUDED.payload,
-               available_at=0,
+               created_at=CASE WHEN agent_conversation_projection_outbox.state='expired'
+                 THEN EXCLUDED.created_at ELSE agent_conversation_projection_outbox.created_at END,
+               available_at=CASE WHEN agent_conversation_projection_outbox.state='expired'
+                 THEN EXCLUDED.available_at ELSE agent_conversation_projection_outbox.available_at END,
                attempts=0,
                state=EXCLUDED.state,
                subscription_key=EXCLUDED.subscription_key,
@@ -453,44 +491,32 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
                subscription_key=EXCLUDED.subscription_key,updated_at=EXCLUDED.updated_at`,
             [key, job.msgId, job.subscriptionKey, Date.now()],
           );
+        }
+        for (const skip of input.skips)
+          await client.query(
+            `INSERT INTO agent_conversation_projection_skips
+              (audience_key,projection_revision,msg_id,code,created_at,subscription_key)
+             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+            [key, skip.projectionRevision, skip.msgId, skip.code, Date.now(), skip.subscriptionKey ?? null],
+          );
+        for (const job of input.jobs)
           await client.query(
             `UPDATE agent_conversation_projection_skips SET released_at=$3,resolution='authoritative recovery'
-             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL`,
-            [key, job.msgId, Date.now()],
+             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL AND projection_revision <= $4`,
+            [key, job.msgId, Date.now(), job.projectionRevision],
+          );
+        await holdNewestGaps(client, key);
+        for (const job of input.jobs) {
+          await client.query(
+            `UPDATE agent_conversation_projection_holds SET subscription_key=$3
+             WHERE audience_key=$1 AND msg_id=$2 AND subscription_key IS NULL`,
+            [key, job.msgId, job.subscriptionKey],
           );
           await client.query(
             `UPDATE agent_conversation_projection_holds SET released_at=$3,resolution='authoritative recovery'
-             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL`,
-            [key, job.msgId, Date.now()],
+             WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL AND COALESCE(projection_revision,0) <= $4`,
+            [key, job.msgId, Date.now(), job.projectionRevision],
           );
-        }
-        for (const skip of input.skips) {
-          await client.query(
-            `INSERT INTO agent_conversation_projection_skips
-              (audience_key,projection_revision,msg_id,code,created_at,subscription_key,released_at,resolution)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
-            [
-              key,
-              skip.projectionRevision,
-              skip.msgId,
-              skip.code,
-              Date.now(),
-              skip.subscriptionKey ?? null,
-              input.jobs.some((job) => job.msgId === skip.msgId) ? Date.now() : null,
-              input.jobs.some((job) => job.msgId === skip.msgId) ? "authoritative recovery" : null,
-            ],
-          );
-          if (
-            ["E_RETAINED_EVENT_GAP", "E_PROOF_UNAVAILABLE"].includes(skip.code) &&
-            !input.jobs.some((job) => job.msgId === skip.msgId)
-          )
-            await client.query(
-              `INSERT INTO agent_conversation_projection_holds
-                (audience_key,msg_id,code,subscription_key,created_at) VALUES($1,$2,$3,$4,$5)
-               ON CONFLICT(audience_key,msg_id,code) DO UPDATE SET
-                 subscription_key=COALESCE(EXCLUDED.subscription_key,agent_conversation_projection_holds.subscription_key)`,
-              [key, skip.msgId, skip.code, skip.subscriptionKey ?? null, Date.now()],
-            );
         }
         await client.query(
           `DELETE FROM agent_conversation_projection_skips WHERE audience_key=$1 AND projection_revision NOT IN
@@ -527,7 +553,7 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
     async reset(audience, expectedVersion, code, detail) {
       const key = projectionReaderAudienceKey(audience);
       const updated = await pg.query(
-        `UPDATE agent_conversation_projection_readers SET version=version+1,updated_at=$3,
+        `UPDATE agent_conversation_projection_readers SET after_cursor=NULL,version=version+1,updated_at=$3,
           recovery_code=$4,recovery_detail=$5 WHERE audience_key=$1 AND version=$2`,
         [key, expectedVersion, Date.now(), code, detail],
       );
@@ -652,6 +678,8 @@ export function createPostgresProjectionReaderStore(connectionString: string): P
       const pool = await pg.pool();
       return withPgTransaction(pool, async (client) => {
         const key = projectionReaderAudienceKey(audience);
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [key]);
+        await holdNewestGaps(client, key);
         const result = await client.query(
           `UPDATE agent_conversation_projection_holds SET released_at=$3,resolution=$4
            WHERE audience_key=$1 AND msg_id=$2 AND released_at IS NULL`,

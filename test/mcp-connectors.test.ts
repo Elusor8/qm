@@ -83,6 +83,28 @@ test("mcp client sends bearer auth", async () => {
   await assert.rejects(() => bad.listTools(), /HTTP 401/);
 });
 
+test("a refused tool call keeps the server's error code", async () => {
+  const codeOf = async (result: Record<string, unknown>) => {
+    const client = createMcpClient({
+      url: "https://crm.example.com/mcp",
+      auth: { mode: "none" },
+      fetchImpl: async () => jsonResponse({ jsonrpc: "2.0", id: 1, result: { ...result, isError: true } }),
+    });
+    const error = await client.callTool("query", {}).then(
+      () => assert.fail("the call should be refused"),
+      (thrown: unknown) => thrown as { code?: unknown; message: string },
+    );
+    assert.match(error.message, /^mcp tool query error: /);
+    return error.code;
+  };
+  const text = (value: string) => ({ content: [{ type: "text", text: value }] });
+  assert.equal(await codeOf(text('{\n  "error": "refused",\n  "code": "E_BAD_CURSOR"\n}')), "E_BAD_CURSOR");
+  assert.equal(await codeOf({ structuredContent: { code: "E_STALE_CURSOR" } }), "E_STALE_CURSOR");
+  assert.equal(await codeOf(text("plain words")), undefined);
+  assert.equal(await codeOf(text('{"code":42}')), undefined);
+  assert.equal(await codeOf({}), undefined);
+});
+
 test("server id validation", () => {
   assert.ok(isValidMcpServerId("salesforce"));
   assert.ok(isValidMcpServerId("crm-2"));

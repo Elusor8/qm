@@ -78,7 +78,7 @@ test("reader recovery reset is audience scoped and leaves accepted outbox work a
   await store.acceptPage({ audience, expectedVersion: 0, jobs: [job(1)], skips: [], afterCursor: "cursor-1" });
   assert.equal(await store.reset(audience, 1, "E_STALE_CURSOR", "retained history changed"), true);
   const checkpoint = await store.get(audience);
-  assert.equal(checkpoint.afterCursor, "cursor-1");
+  assert.equal(checkpoint.afterCursor, null);
   assert.equal(checkpoint.recoveryCode, "E_STALE_CURSOR");
   assert.equal((await store.pending(10, Date.now())).length, 1);
   assert.equal((await store.get({ ...audience, externalPrincipalRef: "mallory" })).version, 0);
@@ -216,4 +216,60 @@ test("rejected delivery processing copies retain provenance but expire message c
     });
   await deliveries.pruneRejectedConversationCopies(Date.now() + 1);
   assert.equal((await deliveries.listShadow({ limit: 200 })).length, 100);
+});
+
+test("replaying an older revision of a message does not release a newer gap", async () => {
+  const store = createMemoryProjectionReaderStore();
+  const key = projectionReaderAudienceKey(audience);
+  const gap = {
+    projectionRevision: 4,
+    msgId: "msg-1",
+    code: "E_RETAINED_EVENT_GAP",
+    subscriptionKey: "subscription-1",
+  };
+  await store.acceptPage({ audience, expectedVersion: 0, jobs: [job(1)], skips: [gap], afterCursor: "cursor-4" });
+  assert.equal(await store.held(key, "subscription-1"), true);
+  await store.acceptPage({ audience, expectedVersion: 1, jobs: [job(1)], skips: [], afterCursor: "cursor-1" });
+  assert.equal(await store.held(key, "subscription-1"), true);
+  assert.equal((await store.skips(audience))[0]!.releasedAt, undefined);
+  await store.acceptPage({ audience, expectedVersion: 2, jobs: [job(5)], skips: [], afterCursor: "cursor-5" });
+  assert.equal(await store.held(key, "subscription-1"), false);
+  assert.equal((await store.skips(audience))[0]!.resolution, "authoritative recovery");
+});
+
+test("a newer gap holds again after an earlier release, and a replayed gap does not", async () => {
+  const store = createMemoryProjectionReaderStore();
+  const key = projectionReaderAudienceKey(audience);
+  const gap = (projectionRevision: number) => ({
+    projectionRevision,
+    msgId: "msg-1",
+    code: "E_RETAINED_EVENT_GAP",
+    subscriptionKey: "subscription-1",
+  });
+  const accept = async (jobs: ReturnType<typeof job>[], skips: ReturnType<typeof gap>[]) =>
+    assert.equal(
+      await store.acceptPage({
+        audience,
+        expectedVersion: (await store.get(audience)).version,
+        jobs,
+        skips,
+        afterCursor: "cursor",
+      }),
+      true,
+    );
+  await accept([], [gap(2)]);
+  await accept([job(2)], [gap(4)]);
+  assert.equal(await store.held(key, "subscription-1"), true);
+  assert.equal(await store.releaseGap(audience, "msg-1", "operator accepted incomplete history"), true);
+  await accept([job(1)], [gap(2)]);
+  await accept([], [gap(4)]);
+  assert.equal(await store.held(key, "subscription-1"), false);
+  await accept([], [gap(6)]);
+  await accept([], [gap(7)]);
+  assert.equal(await store.held(key, "subscription-1"), true);
+  assert.equal(await store.releaseGap(audience, "msg-1", "operator accepted incomplete history"), true);
+  assert.ok((await store.skips(audience)).every((row) => row.releasedAt !== undefined));
+  await accept([job(9)], [gap(8)]);
+  await accept([], [gap(8)]);
+  assert.equal(await store.held(key, "subscription-1"), false);
 });

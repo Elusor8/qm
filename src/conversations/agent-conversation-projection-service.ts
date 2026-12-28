@@ -58,7 +58,6 @@ export interface ProjectionPendingBinding extends ProjectionContext {
 interface ProjectionJobPayload {
   event: ConversationProjectionEvent;
   serverId: string;
-  context?: ProjectionContext;
 }
 
 interface ProjectionEventsPage {
@@ -86,6 +85,7 @@ export interface AgentConversationProjectionService {
     retention: { contentMs: number; sweepMs: number; unresolvedEvidenceLimit: number };
   }>;
   releaseGap(audience: ProjectionReaderAudience, msgId: string, reason: string): Promise<boolean>;
+  resetReader(audience: ProjectionReaderAudience, reason: string): Promise<boolean>;
   start(): void;
   stop(): Promise<void>;
 }
@@ -297,21 +297,31 @@ export function createAgentConversationProjectionService(
     return [...pending, ...links];
   }
 
-  async function linkFor(
-    server: McpServer,
-    event: ConversationProjectionEvent,
-    candidates: ProjectionPendingBinding[],
-  ) {
-    const identity = {
+  function identityFor(server: McpServer, event: ConversationProjectionEvent) {
+    return {
       mailbox: event.mailbox,
       owner: server.zipviz!.actorPrincipalId,
       conversationId: event.conversation_id,
     };
+  }
+
+  function bindingFor(server: McpServer, event: ConversationProjectionEvent, candidates: ProjectionPendingBinding[]) {
+    return candidates.find(
+      (row) =>
+        row.externalThreadRef === event.correlation.external_conversation_ref &&
+        row.owner === server.zipviz!.actorPrincipalId,
+    );
+  }
+
+  async function linkFor(
+    server: McpServer,
+    event: ConversationProjectionEvent,
+    candidates?: ProjectionPendingBinding[],
+  ) {
+    const identity = identityFor(server, event);
     const existing = await deps.links.get(identity);
     if (existing) return existing;
-    const context = candidates.find(
-      (row) => row.externalThreadRef === event.correlation.external_conversation_ref && row.owner === identity.owner,
-    );
+    const context = bindingFor(server, event, candidates ?? (await contexts(server)));
     if (!context) return null;
     const link = await deps.links.record({
       ...identity,
@@ -324,21 +334,23 @@ export function createAgentConversationProjectionService(
       surface: context.surface,
       ...(context.destination ? { destination: context.destination } : {}),
     });
-    await pendingBindings.delete(context.id);
+    if (!pendingBindings.deleteIf) throw new Error("pending conversation bindings require conditional delete support");
+    await pendingBindings.deleteIf(
+      context.id,
+      (row) => row.sessionId === context.sessionId && row.createdAt === context.createdAt,
+    );
     return link;
   }
 
-  async function readAudience(
-    server: McpServer,
-    candidates: ProjectionPendingBinding[],
-    recoveryAfter?: string | null,
-  ): Promise<void> {
+  async function readAudience(server: McpServer, candidates: ProjectionPendingBinding[]): Promise<void> {
     const audience = audienceFor(server);
     const context = candidates[0];
     if (!audience || !context || !server.zipviz) return;
+    const audienceKey = projectionReaderAudienceKey(audience);
+    let expectedVersion: number | undefined;
     for (let pages = 0; pages < MAX_PAGES_PER_SWEEP && !stopping; pages += 1) {
       const checkpoint = await readers.get(audience);
-      const readAfter = recoveryAfter === undefined ? checkpoint.afterCursor : recoveryAfter;
+      if (checkpoint.version !== (expectedVersion ?? checkpoint.version)) return;
       let result: ProjectionEventsPage;
       try {
         result = page(
@@ -347,7 +359,7 @@ export function createAgentConversationProjectionService(
             {
               mailbox: audience.mailbox,
               limit: PAGE_SIZE,
-              ...(readAfter ? { after_cursor: readAfter } : {}),
+              ...(checkpoint.afterCursor ? { after_cursor: checkpoint.afterCursor } : {}),
             },
             {
               principalId: server.zipviz.actorPrincipalId,
@@ -361,54 +373,36 @@ export function createAgentConversationProjectionService(
         );
       } catch (error) {
         const code = String((error as { code?: unknown }).code ?? "");
-        if (code === "E_STALE_CURSOR" || code === "E_BAD_CURSOR") {
-          await readers.reset(audience, checkpoint.version, code, errMessage(error));
-          if (recoveryAfter === undefined) await readAudience(server, candidates, null);
-          return;
-        }
-        throw error;
+        if (!checkpoint.afterCursor || !["E_STALE_CURSOR", "E_BAD_CURSOR"].includes(code)) throw error;
+        await readers.reset(audience, checkpoint.version, code, errMessage(error));
+        return;
       }
       const jobs: ProjectionOutboxJob[] = [];
+      const unlinked: ConversationProjectionEvent[] = [];
       const quarantined: ProjectionSkipMarker[] = [];
       for (const candidate of result.events) {
         try {
           const event = projectionEvent(candidate, audience);
-          const link = await linkFor(server, event, candidates);
-          const subscriptionKey = agentConversationLinkId({
-            owner: server.zipviz!.actorPrincipalId,
-            mailbox: event.mailbox,
-            conversationId: event.conversation_id,
-          });
-          const payload: ProjectionJobPayload = {
-            event,
-            serverId: server.id,
-            ...(link
-              ? {
-                  context: {
-                    owner: link.owner,
-                    ownerScopeId: link.ownerScopeId,
-                    threadRef: link.openerThreadRef,
-                    sessionId: link.openerSessionId,
-                    surface: link.surface,
-                    ...(link.destination ? { destination: link.destination } : {}),
-                  },
-                }
-              : {}),
-          };
+          const identity = identityFor(server, event);
+          const link = await deps.links.get(identity);
+          const binding = link ? undefined : bindingFor(server, event, candidates);
+          const payload: ProjectionJobPayload = { event, serverId: server.id };
+          const now = Date.now();
           jobs.push({
-            id: JSON.stringify([projectionReaderAudienceKey(audience), event.event_id]),
-            audienceKey: projectionReaderAudienceKey(audience),
+            id: JSON.stringify([audienceKey, event.event_id]),
+            audienceKey,
             eventId: event.event_id,
             projectionRevision: event.projection_revision,
             destinationRevision: link?.createdAt ?? 0,
             payload,
-            createdAt: Date.now(),
-            availableAt: 0,
+            createdAt: now,
+            availableAt: now,
             attempts: 0,
-            state: link ? "ready" : "awaiting_binding",
-            subscriptionKey,
+            state: link || binding ? "ready" : "awaiting_binding",
+            subscriptionKey: agentConversationLinkId(identity),
             msgId: event.msg_id,
           });
+          if (binding) unlinked.push(event);
         } catch (error) {
           const row = object(candidate);
           quarantined.push({
@@ -421,7 +415,9 @@ export function createAgentConversationProjectionService(
       const skips: ProjectionSkipMarker[] = [];
       for (const value of result.skipped) {
         const marker = skipMarker(value);
-        const subscriptionKey = await readers.subscriptionForMsg(audience, marker.msgId);
+        const subscriptionKey =
+          jobs.find((job) => job.msgId === marker.msgId)?.subscriptionKey ??
+          (await readers.subscriptionForMsg(audience, marker.msgId));
         skips.push({ ...marker, ...(subscriptionKey ? { subscriptionKey } : {}) });
       }
       skips.push(...quarantined);
@@ -435,8 +431,10 @@ export function createAgentConversationProjectionService(
         skips,
         afterCursor,
       });
-      recoveryAfter = undefined;
-      if (!accepted || !result.has_more) return;
+      if (!accepted) return;
+      for (const event of unlinked) await linkFor(server, event, candidates);
+      if (!result.has_more) return;
+      expectedVersion = checkpoint.version + 1;
     }
   }
 
@@ -447,12 +445,7 @@ export function createAgentConversationProjectionService(
         const event = payload.event;
         const server = await deps.mcpServers.get(payload.serverId);
         if (!server?.zipviz) throw new Error("projection server binding no longer exists");
-        let link = await deps.links.get({
-          owner: server.zipviz.actorPrincipalId,
-          mailbox: event.mailbox,
-          conversationId: event.conversation_id,
-        });
-        if (!link) link = await linkFor(server, event, await contexts(server));
+        const link = await linkFor(server, event);
         if (!link) {
           await readers.defer(job.id, job.projectionRevision, Date.now(), "awaiting binding");
           continue;
@@ -461,7 +454,7 @@ export function createAgentConversationProjectionService(
           await readers.defer(job.id, job.projectionRevision, Date.now(), "subscription held by gap");
           continue;
         }
-        const context: ProjectionContext = payload.context ?? {
+        const context: ProjectionContext = {
           owner: link.owner,
           ownerScopeId: link.ownerScopeId,
           threadRef: link.openerThreadRef,
@@ -561,6 +554,13 @@ export function createAgentConversationProjectionService(
     hintSuccess,
     sweep,
     releaseGap: (audience, msgId, reason) => readers.releaseGap(audience, msgId, reason),
+    async resetReader(audience, reason) {
+      for (;;) {
+        const { version } = await readers.get(audience);
+        if (version === 0) return false;
+        if (await readers.reset(audience, version, "OPERATOR_RESET", reason)) return true;
+      }
+    },
     async diagnostics() {
       const checkpoints = await Promise.all(
         (await deps.mcpServers.list()).map(async (server) => {
