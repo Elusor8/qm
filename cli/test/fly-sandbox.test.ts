@@ -578,6 +578,25 @@ else console.log("ok");`,
   }
 });
 
+test("the auth app gets time to finish a sign-in email when its machine is stopped", () => {
+  const config: QmConfig = {
+    contract: 1,
+    orgId: "acme",
+    publicUrl: "https://qm.example.test",
+    target: "fly",
+    region: "sjc",
+    flyOrg: "personal",
+    services: ["core", "portal", "auth"],
+    plugins: [],
+    skills: [],
+    env: {},
+    imageOverrides: {},
+  };
+  const topLevel = derivedTomlFor(config, "auth", repoRoot).split(/^\s*\[/m)[0]!;
+  assert.match(topLevel, /^kill_signal = "SIGTERM"$/m);
+  assert.match(topLevel, /^kill_timeout = "30s"$/m);
+});
+
 interface IdleCase {
   envs?: Record<string, unknown>;
   crashed?: boolean;
