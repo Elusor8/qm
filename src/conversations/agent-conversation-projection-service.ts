@@ -374,8 +374,8 @@ export function createAgentConversationProjectionService(
         const code = String((error as { code?: unknown }).code ?? "");
         if (restarted.has(audienceKey) || !checkpoint.afterCursor || !["E_STALE_CURSOR", "E_BAD_CURSOR"].includes(code))
           throw error;
-        await readers.reset(audience, checkpoint.version, code, errMessage(error));
         restarted.add(audienceKey);
+        if (!(await readers.reset(audience, checkpoint.version, code, errMessage(error)))) return;
         continue;
       }
       const jobs: ProjectionOutboxJob[] = [];

@@ -119,6 +119,10 @@ async function readerAgainst(t: TestContext, answer: (read: Read) => Answer | Pr
     else if (request.params.name === "zipviz_conversation_projection_events") {
       const read = { afterCursor: request.params.arguments.after_cursor };
       reads.push(read);
+      if (reads.length > 200) {
+        await sleep(1);
+        assert.fail("the reader asked the mailbox for far more pages than its sweeps allow");
+      }
       const reply = await answer(read);
       result =
         "refuse" in reply
@@ -273,31 +277,61 @@ test("a read that a reset overtakes leaves the newer session's binding in place"
   assert.deepEqual(await turns(), [1]);
 });
 
-test("an accepted turn keeps the session that was open when it was read", async (t) => {
-  const elsewhere = Array.from({ length: 32 }, (_, index) => ({
-    ...event(1, "us", index + 1),
-    event_id: `elsewhere-${index}`,
-    msg_id: `elsewhere-${index}`,
-    conversation_id: `elsewhere-${index}`,
-    correlation: { ...event(1, "us", 1).correlation, external_conversation_ref: "slack:U1:elsewhere" },
-  }));
-  const { built, turns, reader } = await readerAgainst(t, ({ afterCursor }) => ({
-    events: afterCursor ? [] : [...elsewhere, event(1, "us", 33)],
-    cursor: "page-1",
-  }));
-  const link = () => built.conversationLinks.get({ owner: "U1", mailbox, conversationId });
-  assert.equal(await link(), null);
-
-  await built.conversationProjection.resetReader((await reader()).audience, "a newer session opened");
-  await openConversation(built, "session-newer");
+test("a refused read that a reset overtakes waits for the next sweep", async (t) => {
+  let overtake = async () => {};
+  let refusing = false;
+  const { built, turns, reader } = await readerAgainst(t, async ({ afterCursor }) => {
+    if (!refusing) return { events: [], cursor: "start" };
+    if (afterCursor !== "start") return { events: [event(1, "us", 1)], cursor: "after-1" };
+    await overtake();
+    return { refuse: "E_BAD_CURSOR" };
+  });
+  const { audience } = await reader();
+  overtake = async () => {
+    assert.equal(await built.conversationProjection.resetReader(audience, "a newer session took over"), true);
+    await openConversation(built, "session-newer");
+  };
+  refusing = true;
   await built.conversationProjection.sweep();
-  assert.equal((await link())?.openerSessionId, "session-open");
+  assert.deepEqual(await turns(), []);
+
+  await built.conversationProjection.sweep();
+  const link = await built.conversationLinks.get({ owner: "U1", mailbox, conversationId });
+  assert.equal(link?.openerSessionId, "session-newer");
   assert.deepEqual(await turns(), [1]);
-  assert.deepEqual(
-    (await built.conversationProjection.diagnostics()).pendingBindings.map((row) => row.sessionId),
-    ["session-newer"],
-  );
 });
+
+for (const [replayed, revision] of [
+  ["the same revision", 33],
+  ["a later revision", 34],
+] as const)
+  test(`an accepted turn read again at ${replayed} keeps the session that was open first`, async (t) => {
+    const elsewhere = Array.from({ length: 32 }, (_, index) => ({
+      ...event(1, "us", index + 1),
+      event_id: `elsewhere-${index}`,
+      msg_id: `elsewhere-${index}`,
+      conversation_id: `elsewhere-${index}`,
+      correlation: { ...event(1, "us", 1).correlation, external_conversation_ref: "slack:U1:elsewhere" },
+    }));
+    let replaying = false;
+    const { built, turns, reader } = await readerAgainst(t, ({ afterCursor }) => ({
+      events: afterCursor ? [] : [...elsewhere, event(1, "us", replaying ? revision : 33)],
+      cursor: "page-1",
+    }));
+    replaying = true;
+    const link = () => built.conversationLinks.get({ owner: "U1", mailbox, conversationId });
+    assert.equal(await link(), null);
+
+    await built.conversationProjection.resetReader((await reader()).audience, "a newer session opened");
+    await openConversation(built, "session-newer");
+    for (let sweeps = 0; sweeps < 5 && !(await link()); sweeps += 1) await built.conversationProjection.sweep();
+    assert.equal((await link())?.openerSessionId, "session-open");
+    assert.deepEqual(await turns(), [1]);
+    assert.deepEqual(
+      (await built.conversationProjection.diagnostics()).pendingBindings.map((row) => row.sessionId),
+      ["session-newer"],
+    );
+  });
 
 test("a gap read with its message's older turn holds only that conversation", async (t) => {
   const other = {
@@ -311,6 +345,33 @@ test("a gap read with its message's older turn holds only that conversation", as
     skipped: afterCursor ? [] : [{ projection_revision: 4, msg_id: "msg-1", code: "E_RETAINED_EVENT_GAP" }],
     cursor: "page-1",
   }));
+  assert.deepEqual(
+    (await built.deliveries.pending("principal")).map((row) => row.provenance?.conversation?.conversationId),
+    [other.conversation_id],
+  );
+});
+
+test("a gap whose conversation becomes known later stops holding the others", async (t) => {
+  const other = {
+    ...event(1, "us", 2),
+    event_id: "event-other",
+    msg_id: "msg-other",
+    conversation_id: "conv-00000000-0000-4000-8000-000000000002",
+  };
+  let replaying = false;
+  const { built, reader } = await readerAgainst(t, ({ afterCursor }) => {
+    if (afterCursor) return { events: [], cursor: "page-1" };
+    return replaying
+      ? { events: [event(1, "us", 1), other], cursor: "page-1" }
+      : {
+          events: [],
+          skipped: [{ projection_revision: 4, msg_id: "msg-1", code: "E_RETAINED_EVENT_GAP" }],
+          cursor: "page-1",
+        };
+  });
+  replaying = true;
+  await built.conversationProjection.resetReader((await reader()).audience, "read the older turns");
+  await built.conversationProjection.sweep();
   assert.deepEqual(
     (await built.deliveries.pending("principal")).map((row) => row.provenance?.conversation?.conversationId),
     [other.conversation_id],

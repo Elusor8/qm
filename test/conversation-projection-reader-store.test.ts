@@ -266,4 +266,7 @@ test("a newer gap holds again after an earlier release, and a replayed gap does 
   assert.equal(await store.held(key, "subscription-1"), false);
   await accept([], [gap(6)]);
   assert.equal(await store.held(key, "subscription-1"), true);
+  await accept([job(9)], [gap(8)]);
+  await accept([], [gap(8)]);
+  assert.equal(await store.held(key, "subscription-1"), false);
 });
