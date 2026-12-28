@@ -95,14 +95,14 @@ test("Project trigger access follows current membership while Slack-group owner 
     owner: "member",
     createdBy: "member",
     action: "project hook",
-    verification: { scheme: "github", secret: "project-hook-secret" },
+    verification: { scheme: "github", secret: "project-hook-secret".repeat(2) },
   });
   const slackWebhook = await built.app.createWebhook({
     ownerScopeId: slackScope,
     owner: "member",
     createdBy: "member",
     action: "slack hook",
-    verification: { scheme: "github", secret: "slack-hook-secret" },
+    verification: { scheme: "github", secret: "slack-hook-secret".repeat(2) },
   });
 
   const control = createControlService(built.app, built.scheduler);

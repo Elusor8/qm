@@ -837,7 +837,7 @@ test("webhook create surfaces the inbound url + the secret verbatim; list elides
   const r = await control.createWebhook(
     {
       action: "handle the event",
-      verification: { scheme: "github", secret: "shh-secret" },
+      verification: { scheme: "github", secret: "shh-secret".repeat(4) },
       filters: [{ path: "action", in: ["opened"] }],
     },
     claims("U1"),
@@ -846,7 +846,7 @@ test("webhook create surfaces the inbound url + the secret verbatim; list elides
   assert.ok(r.ok, JSON.stringify(r));
   // The url is absolute (publicly reachable) and the secret is returned verbatim ONCE.
   assert.equal(r.url, `https://portal.example/v1/webhooks/incoming/${r.webhook.id}`);
-  assert.equal(r.secret, "shh-secret");
+  assert.equal(r.secret, "shh-secret".repeat(4));
   assert.equal(r.webhook.owner, "U1");
 
   const listed = await control.listWebhooks(claims("U1"));

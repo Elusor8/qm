@@ -219,7 +219,7 @@ describe("user-scoped routes require a portal-verified actor when enforcement is
       owner: "U2",
       createdBy: "U2",
       action: "private webhook",
-      verification: { scheme: "hmac-sha256", secret: "webhook-secret" },
+      verification: { scheme: "hmac-sha256", secret: "webhook-secret".repeat(3) },
     });
     assert.equal((await fetch(`${base}/v1/webhooks?viewer=U2`, { headers: aliceHeaders })).status, 403);
     assert.deepEqual(

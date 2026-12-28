@@ -82,7 +82,7 @@ async function setup(): Promise<{ app: App; deps: ReturnType<typeof makeDeps> }>
   });
   await deps.webhooks.create({
     action: "triage",
-    verification: { scheme: "github", secret: "scope-secret" },
+    verification: { scheme: "github", secret: "scope-secret".repeat(3) },
     owner: "U2",
     createdBy: "U2",
     ownerScopeId: channelScope,
@@ -293,12 +293,12 @@ test("webhook secrets are redacted by the route, not the app layer", async () =>
   const deps = makeDeps();
   await deps.webhooks.create({
     action: "signed",
-    verification: { scheme: "hmac-sha256", secret: "topsecret" },
+    verification: { scheme: "hmac-sha256", secret: "topsecret".repeat(4) },
     owner: U1,
     createdBy: U1,
     ownerScopeId: channelScope,
   });
   const app = createApp(deps as unknown as AppDeps);
   const out = await app.listScopeResources(U1, channelScope);
-  assert.equal(out!.webhooks[0]!.verification.secret, "topsecret");
+  assert.equal(out!.webhooks[0]!.verification.secret, "topsecret".repeat(4));
 });

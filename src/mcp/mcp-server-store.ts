@@ -1,11 +1,5 @@
-// Registry of admin-configured MCP servers.
-//
-// Admin-only by design: registering a server points every scope's agents at
-// an outbound HTTP endpoint, so end users must not be able to add one (SSRF
-// and exfiltration surface). Secrets live in the record like other stored
-// connector credentials — reachable only through core, never injected into sandboxes.
-
 import type { DurableMap } from "../persistence/durable-map.ts";
+import type { MapSecrets } from "../persistence/sealed-map.ts";
 import type { ZipvizBinding } from "./zipviz-runtime-context.ts";
 
 export type McpServerAuthMode = "none" | "bearer" | "client-credentials";
@@ -24,6 +18,12 @@ export interface McpServer {
   updatedAt: number;
   updatedBy: string;
 }
+
+export const mapMcpServerSecrets: MapSecrets<McpServer> = (server, change) => ({
+  ...server,
+  ...(server.bearerToken ? { bearerToken: change(server.bearerToken) } : {}),
+  ...(server.clientSecret ? { clientSecret: change(server.clientSecret) } : {}),
+});
 
 const ID_PATTERN = /^[a-z][a-z0-9-]{1,39}$/;
 

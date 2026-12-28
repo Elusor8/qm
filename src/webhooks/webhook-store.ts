@@ -1,5 +1,7 @@
 import type { RecipientConsent, Webhook } from "../types.ts";
+import { isStrongSigningSecret, MIN_SIGNING_SECRET_LENGTH } from "../auth/source-auth.ts";
 import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
+import type { MapSecrets } from "../persistence/sealed-map.ts";
 import {
   assertNoEscalation,
   buildTriggerBase,
@@ -28,6 +30,11 @@ export interface WebhookStore {
   recordFire(id: string, info: { at: number; deliveryId?: string; error?: string }): Promise<void>;
 }
 
+export const mapWebhookSecrets: MapSecrets<Webhook> = (webhook, change) =>
+  webhook.verification?.secret
+    ? { ...webhook, verification: { ...webhook.verification, secret: change(webhook.verification.secret) } }
+    : webhook;
+
 export function createWebhookStore(backing: DurableMap<Webhook> = createMemoryMap<Webhook>()): WebhookStore {
   return {
     async create(input) {
@@ -53,6 +60,9 @@ export function createWebhookStore(backing: DurableMap<Webhook> = createMemoryMa
         contentPart(input.destination),
         contentPart(allowMutatingTools),
       ]);
+      if (!isStrongSigningSecret(input.verification.secret) && !(await backing.get(contentId))) {
+        throw new Error(`webhook signing secret must be at least ${MIN_SIGNING_SECRET_LENGTH} characters`);
+      }
       const webhook = await createDeduped(backing, contentId, (id) => ({
         ...buildTriggerBase(input, id, Date.now()),
         action: input.action,
@@ -60,6 +70,10 @@ export function createWebhookStore(backing: DurableMap<Webhook> = createMemoryMa
         ...(filters ? { filters } : {}),
         ...(allowMutatingTools ? { allowMutatingTools: true } : {}),
       }));
+      if (!webhook.verification.secret) {
+        await backing.merge(webhook.id, { verification: input.verification });
+        webhook.verification = input.verification;
+      }
       if (webhook.enabled) return webhook;
       await setTriggerEnabled(backing, webhook.id, true);
       return { ...webhook, enabled: true };

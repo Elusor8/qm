@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createPostgresMapFactory } from "../src/persistence/durable-map.ts";
 import { createCronStore } from "../src/cron/cron-store.ts";
 import { createPostgresCronFireStore } from "../src/cron/cron-fire-store.ts";
-import { scopeId, type Cron } from "../src/types.ts";
+import { scopeId, type Cron, type Webhook } from "../src/types.ts";
 import {
   createKeychain,
   KeychainError,
@@ -12,6 +12,13 @@ import {
   type KeychainGrant,
 } from "../src/credentials/keychain.ts";
 import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts";
+import type { McpServer } from "../src/mcp/mcp-server-store.ts";
+import { sleep } from "../src/util/async.ts";
+import { createSealedMap } from "../src/persistence/sealed-map.ts";
+import { createWebhookStore, mapWebhookSecrets } from "../src/webhooks/webhook-store.ts";
+
+import { buildApp } from "../src/wiring.ts";
+import { testConfig } from "./support/test-config.ts";
 
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the Postgres map tests";
@@ -21,7 +28,7 @@ before(async () => {
   const pg = (await import("pg")).default;
   const p = new pg.Pool({ connectionString: URL });
   await p.query(
-    "DROP TABLE IF EXISTS map_widgets, map_crons, map_cron_fires, map_keychain_creds, map_keychain_grants, map_keychain_asks, process_sessions, durable_map_versions CASCADE",
+    "DROP TABLE IF EXISTS map_widgets, map_crons, map_cron_fires, map_keychain_creds, map_keychain_grants, map_keychain_asks, map_sealed_webhooks, process_sessions, durable_map_versions CASCADE",
   );
   await p.end();
 });
@@ -294,5 +301,109 @@ test("pg map: concurrent keychain instances claim a once grant exactly once", { 
   } finally {
     await first.pool.close();
     await second.pool.close();
+  }
+});
+
+test("pg map: a webhook secret never reaches the stored column, old rows included", { skip }, async () => {
+  const { map, pool } = createPostgresMapFactory(URL!);
+  const plain = map<Webhook>("map_sealed_webhooks");
+  const sealed = createSealedMap(
+    plain,
+    mapWebhookSecrets,
+    deriveConnectorKey("synthetic key material", "stored-secrets"),
+  );
+  const column = async () => JSON.stringify(await pool.q("SELECT json FROM map_sealed_webhooks"));
+  const input = (secret: string) => ({
+    ownerScopeId: scopeId("personal", "U1"),
+    owner: "U1",
+    createdBy: "U1",
+    action: "triage",
+    verification: { scheme: "github" as const, secret },
+  });
+  const oldSecret = "old-synthetic-secret".repeat(2);
+  const newSecret = "new-synthetic-secret".repeat(2);
+
+  const old = await createWebhookStore(plain).create(input(oldSecret));
+  assert.ok((await column()).includes(oldSecret));
+  const store = createWebhookStore(sealed);
+  const fresh = await store.create(input(newSecret));
+  assert.equal(await sealed.sealExisting(), 1);
+  assert.equal(await sealed.sealExisting(), 0);
+
+  const stored = await column();
+  assert.ok(!stored.includes(oldSecret) && !stored.includes(newSecret));
+  await store.setEnabled(old.id, false);
+  assert.equal((await store.get(old.id))?.verification.secret, oldSecret);
+  assert.equal((await store.get(fresh.id))?.verification.secret, newSecret);
+});
+
+test("pg map: the app itself seals webhook secrets and connector tokens, old rows included", { skip }, async () => {
+  const schema = "map_sealed_wiring";
+  const { pool: admin } = createPostgresMapFactory(URL!);
+  await admin.q(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+  await admin.q(`CREATE SCHEMA ${schema}`);
+  await admin.close();
+  const ownSchema = new globalThis.URL(URL!);
+  ownSchema.searchParams.set("options", `-c search_path=${schema}`);
+  const { map, pool } = createPostgresMapFactory(ownSchema.href);
+  const built = buildApp(testConfig({ databaseUrl: ownSchema.href }));
+  const connector = (id: string, bearerToken: string): McpServer => ({
+    id,
+    name: "Sealed wiring check",
+    url: "https://mcp.example.com/mcp",
+    auth: "bearer",
+    bearerToken,
+    readOnly: true,
+    enabled: false,
+    updatedAt: 1,
+    updatedBy: "U1",
+  });
+  const hook = (secret: string) => ({
+    ownerScopeId: scopeId("personal", "U1"),
+    owner: "U1",
+    createdBy: "U1",
+    action: "sealed wiring check",
+    verification: { scheme: "github" as const, secret },
+  });
+  const secrets = ["old-token", "new-token", "old-signing", "new-signing"].map((name) =>
+    `synthetic-${name}-`.repeat(3),
+  );
+  const [oldToken, newToken, oldSigning, newSigning] = secrets as [string, string, string, string];
+  const plainHooks = createWebhookStore(map<Webhook>("webhooks"));
+  const column = async () =>
+    JSON.stringify([await pool.q("SELECT json FROM mcp_servers"), await pool.q("SELECT json FROM webhooks")]);
+  const sealedWithin5s = async () => {
+    const deadline = Date.now() + 5_000;
+    while ((await column()).includes("synthetic-") && Date.now() < deadline) await sleep(25);
+    return column();
+  };
+
+  await map<McpServer>("mcp_servers").put("sealed-old", connector("sealed-old", oldToken));
+  const oldHook = await plainHooks.create(hook(oldSigning));
+  await built.mcpServers.put(connector("sealed-new", newToken));
+  const newHook = await built.webhooks.create(hook(newSigning));
+  try {
+    const beforeSweep = await column();
+    assert.ok(beforeSweep.includes(oldToken) && beforeSweep.includes(oldSigning));
+    assert.ok(!beforeSweep.includes(newToken) && !beforeSweep.includes(newSigning), "new rows are never stored plain");
+    built.storedSecretSealer.start(50);
+    const stored = await sealedWithin5s();
+    for (const secret of secrets) assert.ok(!stored.includes(secret));
+
+    await map<McpServer>("mcp_servers").put("sealed-late", connector("sealed-late", oldToken));
+    assert.ok(!(await sealedWithin5s()).includes(oldToken), "a row an older instance writes later is sealed too");
+    const restarted = buildApp(testConfig({ databaseUrl: ownSchema.href }));
+    for (const app of [built, restarted]) {
+      assert.equal((await app.mcpServers.get("sealed-old"))?.bearerToken, oldToken);
+      assert.equal((await app.mcpServers.get("sealed-new"))?.bearerToken, newToken);
+      assert.equal((await app.mcpServers.get("sealed-late"))?.bearerToken, oldToken);
+      assert.equal((await app.webhooks.get(oldHook.id))?.verification.secret, oldSigning);
+      assert.equal((await app.webhooks.get(newHook.id))?.verification.secret, newSigning);
+    }
+    await restarted.runtime.stop();
+  } finally {
+    built.storedSecretSealer.stop();
+    await built.runtime.stop();
+    await pool.close();
   }
 });

@@ -303,3 +303,21 @@ test("failed remote calls do not emit post-success hints", async (t) => {
   );
   assert.equal(successes, 0);
 });
+
+test("a connector whose credential is missing is never called without it", async () => {
+  const { fetch, calls } = fakeServerFetch();
+  const servers = createMcpServerStore(createMemoryMap<McpServer>());
+  await servers.put(server({ auth: "bearer", bearerToken: "synthetic-token" }));
+  const service = createMcpToolService({ servers, fetchImpl: fetch });
+  await service.refresh();
+  assert.equal(service.toolDefs().length, TOOLS.length);
+
+  const before = calls.length;
+  await servers.put(server({ auth: "bearer" }));
+  await assert.rejects(service.call("crm_query", {}), /credential for MCP server crm is missing/);
+  await servers.put(server({ auth: "client-credentials", clientId: "crm-client" }));
+  await service.refresh();
+  assert.deepEqual(service.toolDefs(), []);
+  assert.equal(calls.length, before);
+  service.close();
+});
