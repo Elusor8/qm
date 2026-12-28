@@ -129,6 +129,27 @@ test("one malformed stored credential does not stop the other rows from being re
   assert.equal(await sealed.sealExisting(), 1);
   assert.ok(!JSON.stringify(await backing.all()).includes(BEARER));
   assert.equal((await sealed.entries()).length, 2);
+  assert.equal((await sealed.get("broken"))?.bearerToken, undefined, "a credential that is not text reads as missing");
+  assert.deepEqual(await sealed.get("crm"), bearerServer);
+});
+
+test("a webhook stored with a malformed secret works again once it is registered again", async () => {
+  const backing = createMemoryMap<Webhook>();
+  const { id } = await createWebhookStore(backing).create(hook);
+  await backing.merge(id, {
+    verification: { ...hook.verification, secret: { odd: true } as unknown as string },
+  });
+  const store = createWebhookStore(createSealedMap(backing, mapWebhookSecrets, key));
+  assert.equal((await store.create(hook)).verification.secret, HOOK_SECRET);
+  assert.equal((await store.get(id))?.verification.secret, HOOK_SECRET);
+});
+
+test("two passes at once count each converted row once", async () => {
+  const backing = createMemoryMap<McpServer>();
+  await backing.put("crm", bearerServer);
+  const sealed = createSealedMap(backing, mapMcpServerSecrets, key);
+  const counts = await Promise.all([sealed.sealExisting(), sealed.sealExisting()]);
+  assert.equal(counts[0] + counts[1], 1);
   assert.deepEqual(await sealed.get("crm"), bearerServer);
 });
 

@@ -14,7 +14,8 @@ export function createSealedMap<T>(backing: DurableMap<T>, mapSecrets: MapSecret
   const isPlaintext = (secret: unknown) => typeof secret === "string" && !secret.startsWith(SEALED_PREFIX);
   const sealSecret = (secret: string) => `${SEALED_PREFIX}${encryptSecret(secret, key)}`;
   const openSecret = (secret: string): string | undefined => {
-    if (typeof secret !== "string" || isPlaintext(secret)) return secret;
+    if (typeof secret !== "string") return undefined;
+    if (isPlaintext(secret)) return secret;
     try {
       return decryptSecret(secret.slice(SEALED_PREFIX.length), key);
     } catch (error) {
@@ -44,10 +45,16 @@ export function createSealedMap<T>(backing: DurableMap<T>, mapSecrets: MapSecret
           return secret;
         });
         if (!hasPlaintext) continue;
-        await backing.update!(id, (current) =>
-          mapSecrets(current, (secret) => (isPlaintext(secret) ? sealSecret(secret) : secret)),
-        );
-        sealed += 1;
+        let sealedHere = false;
+        await backing.update!(id, (current) => {
+          sealedHere = false;
+          return mapSecrets(current, (secret) => {
+            if (!isPlaintext(secret)) return secret;
+            sealedHere = true;
+            return sealSecret(secret);
+          });
+        });
+        if (sealedHere) sealed += 1;
       }
       return sealed;
     },

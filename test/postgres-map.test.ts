@@ -396,6 +396,7 @@ test("pg map: the app itself seals webhook secrets and connector tokens, old row
     for (const app of [built, restarted]) {
       assert.equal((await app.mcpServers.get("sealed-old"))?.bearerToken, oldToken);
       assert.equal((await app.mcpServers.get("sealed-new"))?.bearerToken, newToken);
+      assert.equal((await app.mcpServers.get("sealed-late"))?.bearerToken, oldToken);
       assert.equal((await app.webhooks.get(oldHook.id))?.verification.secret, oldSigning);
       assert.equal((await app.webhooks.get(newHook.id))?.verification.secret, newSigning);
     }
