@@ -142,8 +142,7 @@ export function createPostgresSessionStore(connectionString: string, opts: Store
   const now = opts.now ?? (() => Date.now());
   const leaseTtlMs = opts.leaseTtlMs ?? 5 * 60_000;
 
-  const notOverheard = (col: string): string =>
-    `(${col}.payload IS NULL OR ${col}.payload NOT LIKE '%"overheard":true%')`;
+  const notOverheard = (col: string): string => `(${col}.payload IS NULL OR ${col}.payload !~ '"overheard": ?true')`;
   const userTurn = (col: string): string => `${col}.type = 'user' AND ${notOverheard(col)}`;
   const lastActivityExpr = (col: string): string => `COALESCE(${col}.last_activity, ${col}.created_at)`;
   const withinParticipantWindow = (entry: string, participant: string): string =>

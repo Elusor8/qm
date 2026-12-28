@@ -1473,12 +1473,8 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                 ],
               };
             }
+            if (p.kind === "input") await deps.sessions.clearSecurityTaint(session.id, input.approval.requestId);
             await pending.delete(input.approval.requestId);
-            if (p.kind === "input") {
-              await deps.sessions
-                .clearSecurityTaint(session.id, input.approval.requestId)
-                .catch(swallowAs("clearSecurityTaint on input approval", false));
-            }
             const useKey = p.approvalKey ?? p.command;
             commandUses.set(useKey, (commandUses.get(useKey) ?? 0) + (scope === "once" ? 1 : Infinity));
             if (scope === "session" || scope === "always") {

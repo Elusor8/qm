@@ -745,11 +745,17 @@ test(
       payload: { overheard: true, ts: "2", name: "Bob", text: "more chatter" },
       scopeLabel: scope,
     });
+    await s.append(lease!, {
+      type: "user",
+      payload: { overheard: true, ts: "3", name: "Bob", text: "held chatter", securityTainted: true },
+      scopeLabel: scope,
+    });
+    await s.clearSecurityTaint(a.id);
     await s.releaseLease(lease!);
 
     const row = (await s.scopeSessionSummaries(scope, false)).find((r) => r.id === a.id)!;
     assert.equal(row.turns, 1, "summary turns excludes overheard");
-    assert.equal(row.messages, 4, "messages still counts every durable entry");
+    assert.equal(row.messages, 5, "messages still counts every durable entry");
     assert.equal(row.firstMessage, "the real question", "overheard is not the first message");
     assert.equal(row.lastMessage, "the real question", "overheard is not the last message");
 
