@@ -27,7 +27,7 @@ after(async () => {
 
 const actor = { externalId: "internal:owner" };
 
-async function post(threadRef: string, turn: Record<string, unknown>) {
+async function post(threadRef: string, turn: Record<string, unknown>, server = base) {
   const body = JSON.stringify({
     surface: "webhook",
     actor,
@@ -37,7 +37,7 @@ async function post(threadRef: string, turn: Record<string, unknown>) {
     ...turn,
   });
   const path = `/v1/turns?_sourceAuthNonce=${randomUUID()}`;
-  const res = await fetch(`${base}${path}`, {
+  const res = await fetch(`${server}${path}`, {
     method: "POST",
     headers: { ...signedHeaders(SECRET, "POST", path, body), "content-type": "application/json" },
     body,
@@ -76,6 +76,31 @@ test("a wake that an unanswered approval holds back is not reported as accepted,
   const accepted = await post(threadRef, wake);
   assert.equal(accepted.status, 202);
   assert.ok(accepted.body.runId);
+});
+
+test("a wake that was held back is still refused when the approval is answered before the reply is sent", async (t) => {
+  const threadRef = "agent:main:webhook:answered-meanwhile";
+  const wake = { triggered: true, idempotencyKey: "webhook:answered-meanwhile:1" };
+  const requestId = await holdThread(threadRef);
+  const answeredMeanwhile = {
+    ...built.app,
+    turn: async (request: TurnRequest) => {
+      const result = await built.app.turn(request);
+      await post(threadRef, { async: false, text: "", approval: { requestId, approved: false } });
+      return result;
+    },
+  };
+  const racing = createServer(answeredMeanwhile, {
+    signingSecret: SECRET,
+    runs: built.runs,
+    sessions: built.sessions,
+  });
+  await new Promise<void>((resolve) => racing.listen(0, resolve));
+  t.after(() => new Promise<void>((resolve) => racing.close(() => resolve())));
+
+  const refused = await post(threadRef, wake, `http://localhost:${(racing.address() as AddressInfo).port}`);
+  assert.equal(refused.status, 409);
+  assert.equal((await post(threadRef, wake)).status, 202);
 });
 
 test("ringing again for a wake that already ran and paused stops being refused once the approval is answered", async () => {
