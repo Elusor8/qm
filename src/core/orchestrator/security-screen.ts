@@ -42,15 +42,21 @@ export function createPayloadPartScreener(deps: Pick<OrchestratorDeps, "security
     classify: (payload: string) => Promise<SecurityScreenVerdict | undefined>,
     withholdAfter = Infinity,
   ): Promise<SecurityScreenVerdict> {
-    const startedAt = Date.now();
     let unscreened: SecurityScreenVerdict | undefined;
+    let timedOut = false;
+    const screenPart = async (payload: string): Promise<SecurityScreenVerdict> => {
+      const startedAt = Date.now();
+      const verdict = (await classify(payload)) ?? unscreenedVerdict();
+      if (verdict.unscreened && Date.now() - startedAt >= timeoutMs / 2) timedOut = true;
+      return verdict;
+    };
     for (let start = 0; start < payloads.length; start += SCREEN_BATCH) {
       if (Date.now() >= withholdAfter) return lateVerdict();
-      for (const verdict of await Promise.all(payloads.slice(start, start + SCREEN_BATCH).map(classify))) {
-        if (verdict?.decision === "strict") return verdict;
-        if (!verdict || verdict.unscreened) unscreened ??= verdict ?? unscreenedVerdict();
+      if (timedOut) break;
+      for (const verdict of await Promise.all(payloads.slice(start, start + SCREEN_BATCH).map(screenPart))) {
+        if (verdict.decision === "strict") return verdict;
+        if (verdict.unscreened) unscreened ??= verdict;
       }
-      if (unscreened && Date.now() - startedAt >= timeoutMs / 2) break;
     }
     return unscreened ?? { decision: "auto" };
   };

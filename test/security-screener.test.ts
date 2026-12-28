@@ -421,3 +421,35 @@ test("a missed part ends the screening only once the screener has been slow", as
   assert.equal(await run(99), 4, "a timer that fires a moment early still counts as a timeout");
   assert.equal(await run(10), 10, "one quick failure does not leave the rest unread");
 });
+
+test("a quick failure among slow answers does not leave the rest unread", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  for (const failing of ["part 0", "part 5"]) {
+    const screened: string[] = [];
+    const verdict = await screenParts(TEN_PARTS, async (part) => {
+      screened.push(part);
+      if (part === failing) return undefined;
+      await Promise.resolve();
+      if (screened.length % 4 === 0) t.mock.timers.setTime(Date.now() + 40);
+      return part === "part 9" ? { decision: "strict", reason: "last part" } : { decision: "auto" };
+    });
+    assert.deepEqual(verdict, { decision: "strict", reason: "last part" }, failing);
+    assert.deepEqual(screened, TEN_PARTS);
+  }
+});
+
+test("a file cut short by a timeout past its time is withheld, not let through", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const screenParts = createPayloadPartScreener({ securityScreenTimeoutMs: 100 });
+  const verdict = await screenParts(
+    TEN_PARTS,
+    async (part) => {
+      if (part === "part 0") t.mock.timers.setTime(Date.now() + 100);
+      return part === "part 0" ? undefined : { decision: "auto" };
+    },
+    Date.now() + 50,
+  );
+  assert.equal(verdict.decision, "strict");
+  assert.match(verdict.reason ?? "", /ran out of time/);
+});

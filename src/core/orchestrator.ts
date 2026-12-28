@@ -2082,8 +2082,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
                 blobTransfer,
                 fileRegistration,
                 turnInboxDir,
-                securityPolicy.inboundScreening === "external" &&
-                  (deps.securityScreener || deps.harness.models.screenSecurity)
+                securityPolicy.inboundScreening === "external"
                   ? async ({ content }) => {
                       withholdFilesAfter ??= Date.now() + ATTACHMENT_SCREEN_BUDGET_MS;
                       const payloads = securityScreenPayloads({
