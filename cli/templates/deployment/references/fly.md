@@ -48,7 +48,8 @@ npm exec qm -- check --live
 `secrets push` ownership-marks service apps before delivering secrets. When
 storage credentials or `DATABASE_URL` are absent, deployment creates or reuses
 private Tigris and Managed Postgres.
-`check --live` proves service health and durable object storage.
+`check --live` proves service health and durable object storage. The portal,
+web-ui and auth stop while idle; the check wakes a stopped one and tests its health.
 
 After the first successful deployment, rerun `npm exec qm -- up` and confirm it
 reconciles the same apps.

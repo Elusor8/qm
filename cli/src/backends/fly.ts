@@ -481,6 +481,10 @@ function flyLiveSession(app: string, machineId: string): void {
   fly(["ssh", "console", "-a", app, "--machine", machineId, "--command", flyLiveSessionCommand(), "--quiet"]);
 }
 
+export function flyWakeCommand(app: string): string {
+  return `node -e "fetch('http://${app}.flycast/healthz',{signal:AbortSignal.timeout(30000)}).then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))"`;
+}
+
 function flyOrgApps(flyOrg: string): Set<string> {
   const raw = fly(["apps", "list", "--org", flyOrg, "--json"]);
   let parsed: unknown;
@@ -1539,6 +1543,7 @@ export async function flyCheckLive(
   const orgApps = flyOrgApps(ctx.flyOrg);
   const expectedId = flyDeploymentId(ctx.flyOrg, ctx.orgId, ctx.appPrefix);
   const failures: string[] = [];
+  const idleApps: string[] = [];
   let coreMachineId = "";
   for (const workload of workloads) {
     const app = `${ctx.appPrefix}-${workload}`;
@@ -1648,7 +1653,9 @@ export async function flyCheckLive(
     }
     if (workload === "core") coreMachineId = machines[0]?.id ?? machines[0]?.ID ?? "";
     if (asleep.length === machines.length) {
-      if (report) step(`${app}: identity/config-matched, asleep while idle (health not checked)`);
+      // A crashed app is stopped too, so it has to start and answer below. The portal does that on its public URL.
+      if (workload !== "portal") idleApps.push(app);
+      if (report) step(`${app}: identity/config-matched, asleep while idle`);
       continue;
     }
     try {
@@ -1682,6 +1689,20 @@ export async function flyCheckLive(
       );
   }
 
+  for (const app of idleApps) {
+    if (!coreMachineId) {
+      failures.push(`${app}: cannot wake the idle app without an identified core machine`);
+      continue;
+    }
+    try {
+      const core = `${ctx.appPrefix}-core`;
+      fly(["ssh", "console", "-a", core, "--machine", coreMachineId, "--command", flyWakeCommand(app), "--quiet"]);
+      if (report) step(`${app}: started on request and healthy`);
+    } catch (error) {
+      failures.push(`${app}: idle app did not start and answer /healthz: ${errMessage(error)}`);
+    }
+  }
+
   const coreEnv = config.env.core ?? {};
   if (coreEnv.SNAPSHOT_STORE === "s3" || coreEnv.TRANSFER_STORE === "s3") {
     if (!coreMachineId) {
@@ -1698,7 +1719,7 @@ export async function flyCheckLive(
 
   const healthUrl = `${config.publicUrl.replace(/\/$/, "")}/healthz`;
   try {
-    const response = await (opts.fetchImpl ?? fetch)(healthUrl, { signal: AbortSignal.timeout(10_000) });
+    const response = await (opts.fetchImpl ?? fetch)(healthUrl, { signal: AbortSignal.timeout(30_000) });
     if (!response.ok) failures.push(`${healthUrl}: HTTP ${response.status}`);
     else if (report) step(`${healthUrl}: HTTP ${response.status}`);
   } catch (error) {
