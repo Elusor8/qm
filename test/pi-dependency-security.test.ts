@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import test from "node:test";
@@ -44,22 +44,52 @@ test("Pi and MCP security overrides are materialized by the root lockfile", () =
   const minimatchManifest = createRequire(piManifest).resolve("minimatch/package.json");
 
   assert.equal(pi?.resolved, piCodingAgentTarball);
-  assert.equal(pi?.hasShrinkwrap, true);
-  assert.deepEqual(lockedVersions(packages, "brace-expansion"), ["5.0.9"]);
-  assert.deepEqual(lockedVersions(packages, "fast-uri").sort(), ["3.1.7", "4.1.4"]);
-  assert.deepEqual(lockedVersions(packages, "hono"), ["4.13.5"]);
-  assert.deepEqual(lockedVersions(packages, "protobufjs"), ["7.6.5"]);
-  assert.deepEqual(lockedVersions(packages, "qs"), ["6.16.0"]);
-  assert.deepEqual(lockedVersions(packages, "undici"), ["8.9.0"]);
-  assert.deepEqual(lockedVersions(packages, "@hono/node-server"), ["2.0.10"]);
-  assert.equal(dependencyVersion(minimatchManifest, "brace-expansion"), "5.0.9");
-  assert.equal(dependencyVersion(piManifest, "undici"), "8.9.0");
-  assert.equal(dependencyVersion(piManifest, "protobufjs"), "7.6.5");
-  assert.equal(installedVersion("@hono/node-server"), "2.0.10");
+  assert.equal(pi?.hasShrinkwrap, undefined);
+  assert.deepEqual(lockedVersions(packages, "brace-expansion"), ["5.0.13"]);
+  assert.deepEqual(lockedVersions(packages, "fast-uri").sort(), ["3.1.9", "4.2.3"]);
+  assert.deepEqual(lockedVersions(packages, "hono"), ["4.13.27"]);
+  assert.deepEqual(lockedVersions(packages, "protobufjs"), ["7.6.6"]);
+  assert.deepEqual(lockedVersions(packages, "qs"), ["6.16.3"]);
+  assert.deepEqual(lockedVersions(packages, "undici"), ["8.12.4"]);
+  assert.deepEqual(lockedVersions(packages, "@hono/node-server"), ["2.1.13"]);
+  assert.equal(dependencyVersion(minimatchManifest, "brace-expansion"), "5.0.13");
+  assert.equal(dependencyVersion(piManifest, "undici"), "8.12.4");
+  assert.equal(dependencyVersion(piManifest, "protobufjs"), "7.6.6");
+  assert.equal(installedVersion("@hono/node-server"), "2.1.13");
   assert.match(
     readFileSync(new URL("../node_modules/@earendil-works/pi-coding-agent/LICENSE", import.meta.url), "utf8"),
     /Copyright \(c\) 2025 Mario Zechner/,
   );
+});
+
+function installedPackages(directory: string): string[] {
+  const root = new URL(`../${directory}/`, import.meta.url);
+  if (!existsSync(root)) return [];
+  return readdirSync(root)
+    .filter((entry) => !entry.startsWith("."))
+    .flatMap((entry) => {
+      const path = `${directory}/${entry}`;
+      if (entry.startsWith("@")) return installedPackages(path);
+      if (!existsSync(new URL(`../${path}/package.json`, import.meta.url))) return [];
+      return [path, ...installedPackages(`${path}/node_modules`)];
+    });
+}
+
+test("Installed packages are exactly the audited lockfile versions", () => {
+  const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8")) as {
+    packages: Record<string, { link?: boolean; version?: string }>;
+  };
+  const installed = installedPackages("node_modules").filter((path) => !lock.packages[path]?.link);
+  const drifted = installed
+    .map((path) => ({
+      path,
+      installed: installedVersion(path.slice("node_modules/".length)),
+      locked: lock.packages[path]?.version,
+    }))
+    .filter((entry) => entry.installed !== entry.locked);
+
+  assert.ok(installed.length > 0);
+  assert.deepEqual(drifted, []);
 });
 
 test("MCP Streamable HTTP works through the patched Hono major", async (t) => {
