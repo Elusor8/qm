@@ -45,7 +45,12 @@ async function postTurn(ctx: ApiCtx): Promise<void> {
   const origin = resolvedOrigin.origin;
   const result = await app.turn({ ...safeBody, ...(origin ? { origin } : {}), async: wantAsync });
   if (result.status === "queued") return sendJson(res, 202, result);
-  if (result.status === "pending_approval" && wantAsync && origin?.kind === "automation") {
+  if (
+    result.status === "pending_approval" &&
+    wantAsync &&
+    origin?.kind === "automation" &&
+    (await app.pendingApprovalForThread(body.conversation.threadRef))
+  ) {
     return sendJson(res, 409, {
       ...result,
       error: "approval_pending",

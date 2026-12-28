@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { signedHeaders } from "../plugins/chassis/src/core-client.ts";
 import { createServer } from "../src/api/server.ts";
+import type { TurnRequest } from "../src/types.ts";
 import { buildApp } from "../src/wiring.ts";
 import { testConfig } from "./support/test-config.ts";
 
@@ -44,12 +45,13 @@ async function post(threadRef: string, turn: Record<string, unknown>) {
   return { status: res.status, body: (await res.json()) as Record<string, any> };
 }
 
-async function holdThread(threadRef: string): Promise<string> {
+async function holdThread(threadRef: string, wake: Partial<TurnRequest> = {}): Promise<string> {
   const held = await built.app.turn({
     surface: "webhook",
     actor,
     conversation: { kind: "dm", threadRef },
     text: `!run ${HELD_COMMAND}`,
+    ...wake,
   });
   assert.equal(held.status, "pending_approval");
   return held.pendingApprovals![0]!.requestId;
@@ -76,10 +78,22 @@ test("a wake that an unanswered approval holds back is not reported as accepted,
   assert.ok(accepted.body.runId);
 });
 
+test("ringing again for a wake that already ran and paused stops being refused once the approval is answered", async () => {
+  const threadRef = "agent:main:webhook:paused";
+  const wake = { triggered: true, idempotencyKey: "webhook:paused:1" };
+  const requestId = await holdThread(threadRef, wake);
+  assert.equal((await post(threadRef, wake)).status, 409);
+
+  await post(threadRef, { async: false, text: "", approval: { requestId, approved: false } });
+  const again = await post(threadRef, wake);
+  assert.equal(again.status, 200);
+  assert.equal(again.body.error, undefined);
+});
+
 test("a person's message in a held conversation still gets the approval to answer", async () => {
   const threadRef = "dm:owner:held";
   const requestId = await holdThread(threadRef);
-  const reply = await post(threadRef, { text: "hello?" });
+  const reply = await post(threadRef, { text: "hello?", liveActor: true });
   assert.equal(reply.status, 200);
   assert.equal(reply.body.status, "pending_approval");
   assert.equal(reply.body.pendingApprovals[0].requestId, requestId);
