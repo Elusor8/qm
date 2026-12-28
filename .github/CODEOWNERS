@@ -1,8 +1,11 @@
+/.dockerignore @stumcc8
 /.github/ @stumcc8
 /.node-version @stumcc8
 /.npmrc @stumcc8
 /cli/ @stumcc8
 /deploy/ @stumcc8
 /fly/ @stumcc8
+/package-lock.json @stumcc8
+/package.json @stumcc8
 /scripts/predeploy-db-snapshot.sh @stumcc8
 /scripts/prod-deploy-guard.sh @stumcc8
